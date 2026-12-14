@@ -1,0 +1,9 @@
+[Unit]
+Description=Measure the Mihomo proxy once per minute
+
+[Timer]
+OnCalendar=*-*-* *:*:45
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

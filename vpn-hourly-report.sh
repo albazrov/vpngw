@@ -32,6 +32,31 @@ fi
 
 NOW_SEC=$(date +%s)
 
+if [[ ${1:-} == --sample-proxy ]]; then
+    targets=("${CHECK_TARGETS[@]}")
+    if (( ${#targets[@]} == 0 )); then
+        targets=(1.1.1.1 8.8.8.8)
+    fi
+    healthy=0
+    speed=-
+    for target in "${targets[@]:0:2}"; do
+        if curl -q -4fsS --noproxy '' --proxy socks5://127.0.0.1:7897 \
+            --connect-timeout 2 --max-time 3 -o /dev/null "https://$target"; then
+            healthy=1
+            speed=$(VPNGW_MEASURE_ROUTE=Mihomo get_vpn_download_speed "$VPN_IF" "" \
+                "${VPNGW_PROXY_SAMPLE_URL:-https://speed.cloudflare.com/__down?bytes=1048576}" 2 5) || speed=-
+            break
+        fi
+    done
+    printf '%s %s %s\n' "$NOW_SEC" "$healthy" "$speed" \
+        >> "$STATS_DIR/report-proxy.$((NOW_SEC / 3600))"
+    exit $?
+fi
+
+REPORT_FORMATTER="$(dirname -- "${BASH_SOURCE[0]}")/vpn-report.py"
+python3 "$REPORT_FORMATTER" --prune "$STATS_DIR" "$NOW_SEC" "${REPORT_TG_INTERVAL:-60}" ||
+    log_message "WARNING: Could not prune report history." "REPORT"
+
 # Функция проверки индивидуальных интервалов времени отправки
 should_send() {
     local enabled="$1"
@@ -43,7 +68,7 @@ should_send() {
 
     local last_send
     last_send=$(cat "$label_file" 2>/dev/null || echo 0)
-    local elapsed_min=$(( (NOW_SEC - last_send) / 60 ))
+    local elapsed_min=$(( NOW_SEC / 60 - last_send / 60 ))
 
     if [ "$elapsed_min" -ge "$interval_min" ]; then
         return 0
@@ -104,29 +129,15 @@ fi
 
 # === 2. БЛОК ОТПРАВКИ В TELEGRAM ===
 if should_send "$REPORT_TO_TG" "$REPORT_TG_INTERVAL" "$TG_LAST_SEND_FILE"; then
-    REPORT="🖥 *$SYSTEM_NAME* | 📊 *Отчет за $REPORT_TG_INTERVAL мин*
-📅 $DATE_NOW | 🕒 $TIME_NOW
-🌐 *AdGuard:* $CUR_IP ($CUR_ISO)
-$(get_vpn_watchdog_report)
---------------------------
-📊 *Статистика:*
-🔑 Статус аккаунта: *$AUTH_STATE*
-✅ Успешных проверок: *$SUCCESS / $CHECKS*
-🔄 Переподключений: *$RECON*
-🌡 Температура CPU: *$CPU_TEMP°C*
-🇷🇺 База RU-IP: *$IPSET_COUNT записей*
-
-🧠 *Оперативная память:*
-Свободно: *$MEM_FREE МБ ($MEM_PCT%)*
-
-💾 *Внешний диск (Логи):*
-Свободно: *$DISK_FREE ($DISK_PCT_FREE%)*
-
-⏱ Аптайм: *$UPTIME*"
-
-    send_tg "$REPORT"
-    echo "$NOW_SEC" > "$TG_LAST_SEND_FILE"
-    log_message "Report successfully sent to Telegram (Interval: ${REPORT_TG_INTERVAL}m)" "REPORT"
+    if REPORT=$(python3 "$REPORT_FORMATTER" \
+        "$STATS_DIR" "$NOW_SEC" "$REPORT_TG_INTERVAL" "$SYSTEM_NAME" "$CUR_IP" "$CUR_ISO" \
+        "$AUTH_STATE" "$CPU_TEMP" "$MEM_FREE" "$MEM_PCT" "$DISK_FREE" "$DISK_PCT_FREE" "$IPSET_COUNT"); then
+        send_tg "$REPORT"
+        echo "$NOW_SEC" > "$TG_LAST_SEND_FILE"
+        log_message "Telegram report submitted (Interval: ${REPORT_TG_INTERVAL}m)" "REPORT"
+    else
+        log_message "ERROR: Could not format Telegram report." "REPORT"
+    fi
 
     ADG_STATUS_OUTPUT=$(timeout 15s "$ADG_BIN" status 2>&1 || true)
     if ADG_UPDATE_NOTICE=$(printf '%s\n' "$ADG_STATUS_OUTPUT" | extract_adguard_update_notice); then

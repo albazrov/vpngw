@@ -1,0 +1,8 @@
+[Unit]
+Description=Sample Mihomo connectivity and download speed
+After=network-online.target mihomo-cli.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/bin/vpngw/vpn-hourly-report.sh --sample-proxy
+TimeoutStartSec=15s

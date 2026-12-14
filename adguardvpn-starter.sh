@@ -225,8 +225,10 @@ try_connect_queue() {
                         continue
                     fi
                     if (( conn_status == 0 )); then
+                        REPORT_RECONNECTS=1
                         debug_log "RECOVERY id=$recovery_id phase=recovered"
                     fi
+                    REPORT_HEALTHY=1
                     inc_stat "cnt_success"
                     debug_log "System is ${CLR_GRN}healthy${CLR_RST}. ISO: [$ACTUAL_ISO]"
                     return 0
@@ -256,9 +258,11 @@ try_connect_queue() {
             local end_time
             end_time=$(date '+%H:%M:%S')
             if (( conn_status == 0 )); then
+                REPORT_RECONNECTS=1
                 debug_log "RECOVERY id=$recovery_id phase=recovered"
             fi
             debug_log "SUCCESS: Connected to $LOC."
+            REPORT_HEALTHY=1
             inc_stat "cnt_recon"
             
             # Формируем короткое сообщение (основные детали функция em_body сгенерирует сама ниже)
@@ -287,6 +291,16 @@ if ! ensure_stats_dir; then
     printf 'Unsafe or missing stats directory: %s (expected root:root 0700)\n' "$STATS_DIR" >&2
     exit 1
 fi
+REPORT_HEALTHY=0
+REPORT_RECONNECTS=0
+# Invoked by the EXIT trap.
+# shellcheck disable=SC2317
+record_adguard_run() {
+    local completed
+    completed=$(date +%s)
+    printf '%s %s %s\n' "$completed" "$REPORT_HEALTHY" "$REPORT_RECONNECTS" \
+        >> "$STATS_DIR/report-adguard.$((completed / 3600))"
+}
 inc_stat "cnt_checks"
 check_temp_health
 
@@ -299,6 +313,7 @@ if [ -f "$AUTH_FLAG" ]; then
 fi
 
 # ПЕРВАЯ И ГЛАВНАЯ ПРОВЕРКА
+trap record_adguard_run EXIT
 check_internet
 HEALTH_STATUS=$?
 if [[ "$HEALTH_STATUS" -eq 0 ]]; then
@@ -313,6 +328,7 @@ if [[ "$HEALTH_STATUS" -eq 0 ]]; then
 
     if [ "$CHECK_PRIORITY" = false ]; then
         ACTUAL_ISO=$(check_geo "$VPN_IF" 2>/dev/null || printf 'unknown')
+        REPORT_HEALTHY=1
         inc_stat "cnt_success"
         debug_log "System is ${CLR_GRN}healthy${CLR_RST}. ISO: [$ACTUAL_ISO]"
         exit 0
@@ -346,6 +362,7 @@ if [[ "$HEALTH_STATUS" -eq 10 ]]; then
         inc_stat "cnt_success"
         debug_log "System recovered after WAN wait. ISO: [$ACTUAL_ISO]"
         if [ "$CHECK_PRIORITY" = false ]; then
+            REPORT_HEALTHY=1
             exit 0
         fi
     fi

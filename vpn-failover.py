@@ -244,6 +244,7 @@ def cleanup(socket):
         OWNED.unlink()
     (RUNTIME / "status").unlink(missing_ok=True)
     (RUNTIME / "checks").unlink(missing_ok=True)
+    (RUNTIME / "report-health").unlink(missing_ok=True)
     (RUNTIME / "scope").unlink(missing_ok=True)
     if LISTENER_OWNED.exists():
         try:
@@ -284,7 +285,12 @@ class Health:
         return self.outage
 
 
-def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False):
+def record_route(state, now):
+    with (RUNTIME / f"report-route.{now // 3600}").open("a") as history:
+        history.write(f"{now} {state}\n")
+
+
+def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False, tunnel_checked_at=None):
     modes = {"AdGuard": "туннель AdGuard", "AdGuard (checking)": "туннель AdGuard (проверяется)",
              "Mihomo": "прокси Mihomo", "blocked": "заблокирован"}
     tunnel_role = "выбран" if state.startswith("AdGuard") else ("ожидает возврата" if healthy else "ожидает восстановления")
@@ -295,16 +301,26 @@ def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False):
     def connectivity(ok):
         return "есть соединение" if ok else "нет ответа HTTPS"
 
+    if tunnel_checked_at is None:
+        tunnel_checked_at = int(time.time())
     snapshot = RUNTIME / "checks.tmp"
     snapshot.write_text(
         f"Режим маршрутизации: {mode}\n"
         f"Выбранный маршрут клиентов IPv4: {modes[state]}\n"
-        f"HTTPS со шлюза: туннель — {tunnel_role}, {connectivity(healthy)} ({time.strftime('%H:%M:%S %Z')})\n"
+        f"HTTPS со шлюза: туннель — {tunnel_role}, {connectivity(healthy)} ({time.strftime('%H:%M:%S %Z', time.localtime(tunnel_checked_at))})\n"
         f"HTTPS со шлюза: прокси — {proxy_role}, {connectivity(proxy_ok)} ({proxy_checked_at})\n"
         + ("Прозрачное проксирование недоступно\n" if state == "blocked" and proxy_ok else "")
     )
     snapshot.chmod(0o644)
     snapshot.replace(RUNTIME / "checks")
+    try:
+        snapshot.write_text(json.dumps({
+            "state": state, "forced": forced, "checked_at": tunnel_checked_at,
+        }))
+        snapshot.chmod(0o644)
+        snapshot.replace(RUNTIME / "report-health")
+    except OSError as exc:
+        logging.warning("Could not save report health snapshot: %s", exc)
 
 
 def parse_args():
@@ -371,6 +387,7 @@ def main():
     proxy_ok = False
     proxy_checked_at = ""
     state = None
+    recorded_route = None
     active = False
     configured = False
     try:
@@ -389,6 +406,7 @@ def main():
             while not stop.is_set():
                 started = time.monotonic()
                 healthy = probe(pool, targets, "--proxy", "", "--interface", f"if!{args.tun}")
+                tunnel_checked_at = int(time.time())
                 outage = health.update(healthy, time.monotonic(), started)
                 forced = args.apply and mode_file.exists()
                 if (forced or outage) and args.apply:
@@ -423,7 +441,16 @@ def main():
                     logging.info("%s (%s)", new_state, "apply" if args.apply else "observe")
                     state = new_state
                 if args.apply:
-                    publish_checks(new_state, healthy, proxy_ok, proxy_checked_at, forced)
+                    now = int(time.time())
+                    route_bucket = (new_state, now // 3600)
+                    if new_state in {"AdGuard", "Mihomo"} and route_bucket != recorded_route:
+                        try:
+                            record_route(new_state, now)
+                            recorded_route = route_bucket
+                        except OSError as exc:
+                            logging.warning("Could not save report route history: %s", exc)
+                    publish_checks(new_state, healthy, proxy_ok, proxy_checked_at,
+                                   forced, tunnel_checked_at)
                 stop.wait(max(0, 2 - (time.monotonic() - started)))
     finally:
         if configured:

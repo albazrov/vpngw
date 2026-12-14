@@ -35,6 +35,7 @@ ROOT_SCRIPTS=(
     vpn-hourly-report.sh
     vpn-hw-check.sh
     vpn-loc-update.sh
+    vpn-report.py
     vpn-log-sync.sh
     vpn-tg-send.sh
 )

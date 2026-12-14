@@ -72,6 +72,7 @@ ROOT_SCRIPTS=(
   vpn-hourly-report.sh
   vpn-hw-check.sh
   vpn-loc-update.sh
+  vpn-report.py
   vpn-log-sync.sh
   vpn-tg-send.sh
 )
@@ -160,7 +161,9 @@ if systemctl cat vpn-tg-bot.service >/dev/null 2>&1; then
     /etc/systemd/system/multi-user.target.wants/vpn-tg-bot.service
 fi
 rm -f /usr/local/bin/vpngw/vpn-tg-bot.sh
+install -o root -g root -m 0644 /home/pi/app/vpngw/deploy/vpngw-proxy-sample.{service,timer} /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now vpngw-proxy-sample.timer
 if systemctl is-active --quiet vpngw-failover.service; then
   systemctl try-restart vpngw-failover.service
 fi
