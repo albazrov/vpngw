@@ -2,7 +2,7 @@
 
 ## Scope and sensitivity
 
-This inventory records production parameters supplied by the operator and implementation details found in repository scripts. It is not a live-system audit: OS version, permissions, running processes, routes, firewall state, Docker installation and mount status still require verification on the Raspberry Pi.
+This inventory records production parameters supplied by the operator and implementation details found in repository scripts. It is not a live-system audit: OS version, permissions, running processes, routes, firewall state and mount status still require verification on the Raspberry Pi.
 
 The network addresses below reveal internal topology. Confirm repository access/classification before publishing. No tokens, passwords, VPN credentials or device authorization URLs belong in this document. Do not copy the contents of `/etc/vpn-gw.conf` or `/etc/msmtprc` into Git, issues or logs.
 
@@ -43,8 +43,6 @@ The Python process is the Telegram runtime; Bash remains for VPN, routing, recov
 | SMTP config path | `/etc/msmtprc` | Provided; script assigns this path after sourcing config |
 | Test deployment directory | Not configured | Proposed separately as `/srv/vpngw-test/`; verify free space/ownership |
 | Production release/rollback layout | Not documented by operator | Current active revision and backup method must be recorded before deployment |
-| Docker Engine/Compose | Engine `29.4.3`, Compose `5.1.3` | Already installed and running Gitea; Docker is an active production workload |
-| Existing Docker container | `gitea` (`gitea/gitea:latest`), running | Snapshot showed it running for about 38 hours; do not restart/prune Docker or alter daemon/network settings during test setup |
 | External storage mount | `/dev/sda1`, ext4, `/mnt/external_data` | Snapshot showed about 54 GB available |
 | Bot supervisor | `vpngw-bot.service` | Verified active 2026-11-01 |
 | Bot unit file | `/etc/systemd/system/vpngw-bot.service` | Current Python service |
@@ -113,7 +111,6 @@ These internal addresses are operator-provided and not independently verified.
 | `IPSET_TIMEOUT` | `172800` seconds | Two days |
 | `SOURCE_URL` | `https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone` | IP range feed |
 | `CHECK_TARGETS` | `1.1.1.1`, `8.8.8.8`, `google.com`, `cloudflare.com` | Connectivity targets |
-| Docker test subnet | Not allocated | Must be checked against all IPv4/IPv6/VPN routes before use |
 | IPv6 routing/firewall policy | Not supplied | Verify on host; do not assume IPv4 policy covers IPv6 |
 
 ### VPN policy and monitoring
@@ -183,9 +180,8 @@ Avoid `systemctl status <pid>` and `ps ... args` until token rotation and deploy
 - Latest collector health snapshot: bot unit `active`, configured VPN interface `tun0` present, `net.ipv4.ip_forward=1`. This is not a full client-routing/connectivity smoke test.
 - `vpn-email-send.sh` assigns `MSMTP_CONF="/etc/msmtprc"` and `MSMTP_ACC="default"` after sourcing the common config, overriding alternatives configured there. `MSMTP_CONF` is also duplicated in the supplied config.
 - `NET_IF_IP`, `ENABLE_SPEED_TEST`, `MIN_SPEED_KBPS` and `LAST_SEND_TIME` had no tracked consumers in the inspected scripts. Check local/untracked consumers before removing them.
-- `vpn-bypass-update.sh` changes IP forwarding, policy routing, iptables and ipset. Installing/running Docker on this router needs a separate reviewed maintenance plan.
+- `vpn-bypass-update.sh` changes IP forwarding, policy routing, iptables and ipset. Exercise route changes on a separate test host.
 - `.gitignore` excludes `*.conf`, `*.env` and `config.sh`; still check Git history/status before assuming no secret was ever committed.
-- Docker Engine `29.4.3` and Compose `5.1.3` are installed; a Gitea container was running during collection. Treat Docker daemon changes/cleanup as production changes and use a separate host for test Docker workloads.
 
 ## Host facts to complete
 
@@ -202,7 +198,6 @@ Do not put secret values in this section.
 - `/dev/shm/vpn_stats`: `root:root 0700` verified 2026-11-01; tmpfiles installed; cold-boot test pending
 - Cron checked against current root crontab on date: `________________`
 - `/mnt/external_data`: `/dev/sda1`, ext4, about 54 GB free in snapshot
-- Docker Engine/Compose: `29.4.3` / `5.1.3`; Gitea container running
 - Current production commit SHA: `1f5eec1` (short SHA)
 - Source checkout at collection: `6cb2721`, **dirty**; fake CLI test was **NOT RUN**
 - A `vpn-functions.sh` backup was observed at `/usr/local/bin/vpngw/vpn-functions.sh.pre-0.1.20261031T203711Z`; presence of the file does not prove rollback was tested
@@ -216,12 +211,12 @@ Run from an authorized local/admin session. Do not print or store config content
 
 ### Automated collector
 
-The repository includes [collect-production-inventory.sh](../tools/collect-production-inventory.sh). It reads an allowlist of non-secret values from `/etc/vpn-gw.conf`, reports selected systemd properties without `ExecStart`/environment, prints process names without arguments, checks configured Telegram tokens in process argv (yes/no and count only), and collects routing/firewall/Docker metadata. It reports Git HEAD and SHA-256 checksums for the installed/source service unit and functions file; the Git HEAD is not treated as proof of what is deployed. The fake CLI test is run only when the source checkout is clean.
+The repository includes [collect-production-inventory.sh](../tools/collect-production-inventory.sh). It reads an allowlist of non-secret values from `/etc/vpn-gw.conf`, reports selected systemd properties without `ExecStart`/environment, prints process names without arguments, checks configured Telegram tokens in process argv (yes/no and count only), and collects routing/firewall metadata. It reports Git HEAD and SHA-256 checksums for the installed/source service unit and functions file; the Git HEAD is not treated as proof of what is deployed. The fake CLI test is run only when the source checkout is clean.
 
 Run only a reviewed copy from a trusted commit on the Pi. The collector sources `/etc/vpn-gw.conf`, so it executes that file as root just like the production scripts. It writes two files, both mode `0600`, and refuses to overwrite either existing output:
 
 - `/root/vpngw-production-inventory-update-<UTC timestamp>.md` — ready-to-review values for the blank fields in this document; process arguments and cron command arguments are omitted.
-- `/root/vpngw-production-inventory-update-<UTC timestamp>-private-details.txt` — detailed routing/firewall/Docker snapshots and sanitized crontab; contains sensitive internal topology and stays outside Git.
+- `/root/vpngw-production-inventory-update-<UTC timestamp>-private-details.txt` — detailed routing/firewall snapshots and sanitized crontab; contains sensitive internal topology and stays outside Git.
 
 Do not commit either raw output or paste it into chat. Review locally and transfer only approved, redacted facts from the Markdown report into this inventory. Keep the private details file at mode `0600` in `/root` and remove it securely according to local policy when no longer needed.
 
@@ -248,4 +243,4 @@ sudo systemctl list-timers --all
 ps -eo user,pid,ppid,lstart,comm | grep -E '[v]pngw-bot|[a]dguardvpn-cli|[a]dguardvpn-starter|[c]url'
 ```
 
-Do not add `ExecStart`, `Environment`, full command-line arguments or raw unit contents to shared output; these may disclose credentials. Check `/dev/shm/vpn_stats` existence/permissions without printing file contents. For the routing/firewall baseline, follow [the Raspberry Pi Docker setup guide](raspberry-pi-4b-docker-test-server-setup.md).
+Do not add `ExecStart`, `Environment`, full command-line arguments or raw unit contents to shared output; these may disclose credentials. Check `/dev/shm/vpn_stats` existence/permissions without printing file contents.
