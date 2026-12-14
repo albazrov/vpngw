@@ -1,0 +1,8 @@
+[Unit]
+Description=Update V2Fly Russian domain rules for dnsmasq
+After=network-online.target dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -ec 'source /etc/vpn-gw.conf; exec /usr/bin/python3 /usr/local/bin/vpngw/vpn-v2fly-ru.py "$$NET_IF" "$$IPSET_NAME"'

@@ -36,6 +36,7 @@ ROOT_SCRIPTS=(
     vpn-hw-check.sh
     vpn-loc-update.sh
     vpn-report.py
+    vpn-v2fly-ru.py
     vpn-log-sync.sh
     vpn-tg-send.sh
 )
