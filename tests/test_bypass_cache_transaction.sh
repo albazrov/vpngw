@@ -17,7 +17,7 @@ new_range=198.51.100.0/24
 shopt -s nullglob
 
 debug_log() { :; }
-send_tg() { :; }
+send_tg() { printf '%s\n' "$1" >> "$case_dir/alerts"; }
 timeout() {
     [[ $2 == curl && ${*: -2:1} == -o ]] || return 1
     printf '%s\n' "$download_content" > "${!#}"
@@ -83,4 +83,23 @@ assert_transaction success "$new_range" 0 0 0 "$new_range" "$new_range"
 assert_transaction invalid "$new_range"$'\ninvalid' 0 0 0 "$old_range" "$old_range"
 assert_transaction failed_rename "$new_range" 1 0 1 "$old_range" "$old_range"
 assert_transaction failed_rollback "$new_range" 1 1 1 "$new_range" "$old_range" "$old_range"
+assert_cache_after_download_failure() (
+    local case_dir="$TEST_DIR/$1" cached_ranges=$2 expected_exit=$3 expected_live=$4 expected_alert=$5
+    local sets="$case_dir/sets" IPSET_CACHE="$case_dir/cache" result=0 fail_rollback=0
+    mkdir -p "$sets"
+    printf '0\n' > "$case_dir/swap_count"
+    : > "$sets/$IPSET_NAME"
+    printf '%s\n' "$cached_ranges" > "$IPSET_CACHE"
+    # Simulate the download failing before it can populate the temporary file.
+    timeout() { return 7; }
+
+    update_ips > "$case_dir/output" 2>&1 || result=$?
+    local staging=("$sets"/vpngw_tmp_*) downloads=("$IPSET_CACHE".*)
+    [[ $result == "$expected_exit" && $(<"$sets/$IPSET_NAME") == "$expected_live" ]]
+    [[ $(<"$IPSET_CACHE") == "$cached_ranges" && ${#staging[@]} == 0 && ${#downloads[@]} == 0 ]]
+    grep -Fq "$expected_alert" "$case_dir/alerts"
+)
+
+assert_cache_after_download_failure valid_cache "$old_range" 0 "$old_range" 'Загружен кэш'
+assert_cache_after_download_failure invalid_cache invalid-cache 1 '' 'База RU-IP недоступна!'
 echo "Bypass cache transaction tests passed"

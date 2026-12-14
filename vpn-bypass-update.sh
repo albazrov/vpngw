@@ -176,22 +176,18 @@ update_ips() {
 
     # 3. Если в памяти пусто — проверяем кэш на флешке
     debug_log "Alternative: RAM is empty. Checking disk cache at $IPSET_CACHE..." "BYPASS"
-    if [ -f "$IPSET_CACHE" ]; then
+    if [[ -f $IPSET_CACHE ]] && replace_ranges "$IPSET_CACHE"; then
         local cache_count cache_date
         cache_count=$(grep -c '/' "$IPSET_CACHE")
         cache_date=$(date -r "$IPSET_CACHE" "+%d.%m.%Y %H:%M")
-        
-        replace_ranges "$IPSET_CACHE" || return 1
-        
         debug_log "Alternative success: Loaded $cache_count ranges from disk cache (dated $cache_date)." "BYPASS"
         send_tg "[$SYSTEM_NAME] ‼️ База не скачана. Загружен кэш с флешки от $cache_date ($cache_count записей)."
         return 0
-    else
-        # 4. Если всё плохо
-        debug_log "CRITICAL: No download, no RAM data, no disk cache found!" "BYPASS"
-        send_tg "[$SYSTEM_NAME] 🆘 КРИТИЧЕСКАЯ ОШИБКА: База RU-IP недоступна!"
-        return 1
     fi
+
+    debug_log "CRITICAL: No usable download, RAM data, or disk cache." "BYPASS"
+    send_tg "[$SYSTEM_NAME] 🆘 КРИТИЧЕСКАЯ ОШИБКА: База RU-IP недоступна!"
+    return 1
 }
 
 
