@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import ipaddress
+from pathlib import Path
 import os
 import re
+import signal
 import socket
 import subprocess
 from typing import Any
 from urllib.parse import urlsplit
 
-ALLOWED_ACTIONS = {"status", "connect", "speed"}
+ALLOWED_ACTIONS = {"status", "connect", "speed", "route"}
 ALLOWED_LOCATIONS = {"RO", "DE", "FI"}
 SPEED_PROFILE_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 SPEED_PROFILE_NAME_PATTERN = re.compile(r"^[^|\r\n]{1,32}$")
 HOSTNAME_PATTERN = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
-CONNECT_TIMEOUT_SECONDS = 120
+FAILOVER_STATUS = Path("/run/vpngw-failover/status")
+CONNECT_TIMEOUT_SECONDS = 240
 
 
 class AdapterError(ValueError):
@@ -30,13 +33,29 @@ class SafeAdapter:
     location code. Everything else is fixed in the script.
     """
 
+    def __init__(
+        self,
+        config_path: str | None = None,
+        functions_path: str | None = None,
+        speed_config_path: str | None = None,
+    ) -> None:
+        self._configured_config_path = config_path
+        self._configured_functions_path = functions_path
+        self._configured_speed_config_path = speed_config_path
+
     def _config_path(self) -> str:
+        if self._configured_config_path is not None:
+            return self._configured_config_path
         return os.environ.get("VPNGW_CONFIG", "/etc/vpngw-bot.conf")
 
     def _functions_path(self) -> str:
+        if self._configured_functions_path is not None:
+            return self._configured_functions_path
         return os.environ.get("VPNGW_FUNCTIONS", "/usr/local/bin/vpngw/vpn-functions.sh")
 
     def _speed_config_path(self) -> str:
+        if self._configured_speed_config_path is not None:
+            return self._configured_speed_config_path
         return os.environ.get("VPNGW_SPEED_CONFIG", "/etc/vpngw-speed-tests.conf")
 
     def _validate_action(self, action: str) -> None:
@@ -91,7 +110,7 @@ class SafeAdapter:
         return {
             "id": profile_id,
             "name": name,
-            "url": url,
+            "url": parsed._replace(scheme="https").geturl(),
             "connect_timeout": connect_seconds,
             "max_time": max_seconds,
         }
@@ -119,9 +138,28 @@ class SafeAdapter:
     def verify_custom_speed_endpoint(self, url: str) -> None:
         self._resolve_public_endpoint(url)
 
+    @staticmethod
+    def _client_route() -> str | None:
+        try:
+            return FAILOVER_STATUS.read_text().strip() or None
+        except OSError:
+            return None
+
     def _run_bash(self, action: str, payload: dict[str, Any]) -> str:
         config_path = self._config_path()
         functions_path = self._functions_path()
+
+        route = (payload.get("_route") or "AdGuard").split(" | ", 1)[0]
+        if route == "AdGuard (checking)":
+            route = "AdGuard"
+        measurement_env = {**os.environ, "VPNGW_SPEED_CONFIG": self._speed_config_path(),
+                           "VPNGW_MEASURE_ROUTE": route}
+
+        if action == "watchdog":
+            script = 'source "$1" && get_vpn_watchdog_report'
+            result = subprocess.run(["/bin/bash", "-c", script, "watchdog", functions_path],
+                                    text=True, capture_output=True, timeout=8)
+            return result.stdout.strip() or "Состояние сторожа неизвестно"
 
         if action == "status":
             script = f'''
@@ -129,16 +167,9 @@ set -e
 if [ -f "{config_path}" ]; then . "{config_path}"; fi
 if [ -f "{functions_path}" ]; then . "{functions_path}"; fi
 if [ -n "${{VPN_IF:-}}" ] && command -v check_geo >/dev/null 2>&1; then
-    loc_raw=$(check_geo "${{VPN_IF}}" detail 2>/dev/null || echo DISCONNECTED)
-    if [[ "$loc_raw" == *"|"* ]]; then
-        loc_country="${{loc_raw%%|*}}"
-        loc_city="${{loc_raw#*|}}"
-        loc="$loc_city ($loc_country)"
-    else
-        loc="$loc_raw"
-    fi
+    loc=$(check_geo "${{VPN_IF}}" report 2>/dev/null) || loc=unavailable
 else
-    loc=DISCONNECTED
+    loc=unavailable
 fi
 if [ -n "${{VPN_IF:-}}" ] && command -v get_vpn_download_speed >/dev/null 2>&1; then
     if speed=$(get_vpn_download_speed "${{VPN_IF}}" 2>/dev/null); then
@@ -151,7 +182,7 @@ else
 fi
 printf "%s|%s\n" "$loc" "$speed"
 '''
-            result = subprocess.run(["/bin/bash", "-lc", script], capture_output=True, text=True, check=False)
+            result = subprocess.run(["/bin/bash", "-lc", script], capture_output=True, text=True, check=False, env=measurement_env)
             if result.returncode != 0:
                 raise AdapterError(f"status command failed: {result.stderr.strip() or result.stdout.strip() or 'unknown error'}")
             return result.stdout.strip()
@@ -159,7 +190,10 @@ printf "%s|%s\n" "$loc" "$speed"
         if action == "speed_options":
             script = f'''
 set -e
+if [ -f "{config_path}" ]; then . "{config_path}"; fi
+speed_config="${{VPNGW_SPEED_CONFIG:-/etc/vpngw-speed-tests.conf}}"
 if [ -f "{functions_path}" ]; then . "{functions_path}"; fi
+export VPNGW_SPEED_CONFIG="$speed_config"
 if ! command -v list_vpn_speed_tests >/dev/null 2>&1; then
     echo "missing list_vpn_speed_tests" >&2
     exit 127
@@ -191,7 +225,9 @@ list_vpn_speed_tests
             script = f'''
 set -e
 if [ -f "{config_path}" ]; then . "{config_path}"; fi
+speed_config="${{VPNGW_SPEED_CONFIG:-/etc/vpngw-speed-tests.conf}}"
 if [ -f "{functions_path}" ]; then . "{functions_path}"; fi
+export VPNGW_SPEED_CONFIG="$speed_config"
 if [ -z "${{VPN_IF:-}}" ] || ! command -v get_vpn_download_speed >/dev/null 2>&1; then
     echo "speed test is unavailable" >&2
     exit 1
@@ -213,7 +249,7 @@ get_vpn_download_speed "${{VPN_IF}}" "$1" "${{2:-}}" "${{3:-}}" "${{4:-}}" "${{5
             result = subprocess.run(
                 args,
                 capture_output=True, text=True, check=False,
-                env={**os.environ, "VPNGW_SPEED_CONFIG": self._speed_config_path()},
+                env=measurement_env,
             )
             if result.returncode != 0:
                 raise AdapterError(f"speed test failed: {result.stderr.strip() or 'profile unavailable'}")
@@ -237,18 +273,33 @@ else
     exit 127
 fi
 '''
+            process = subprocess.Popen(
+                ["/bin/bash", "-lc", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                result = subprocess.run(
-                    ["/bin/bash", "-lc", script],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=CONNECT_TIMEOUT_SECONDS,
-                )
+                stdout, stderr = process.communicate(timeout=CONNECT_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.communicate()
                 raise AdapterError(
-                    f"connect command timed out after {CONNECT_TIMEOUT_SECONDS}s"
+                    f"connect command timed out after {CONNECT_TIMEOUT_SECONDS}s; "
+                    "process group stopped; tunnel state is unknown"
                 ) from exc
+            result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
             if result.returncode != 0:
                 raise AdapterError(f"connect command failed: {result.stderr.strip() or result.stdout.strip() or 'unknown error'}")
             return result.stdout.strip()
@@ -259,15 +310,48 @@ fi
         payload = payload or {}
         self._validate_action(action)
 
-        if action == "status":
-            raw = self._run_bash(action, payload)
-            location, speed = (raw.split("|", 1) + ["0"])[:2]
+        if action == "route":
+            mode = payload.get("mode")
+            if mode not in ("proxy", "auto"):
+                raise AdapterError("Неизвестный режим маршрутизации.")
+            try:
+                result = subprocess.run(
+                    ["/usr/bin/sudo", "-n", "/usr/local/bin/vpngw/vpn-failover.py",
+                     "--set-mode", mode],
+                    capture_output=True, text=True, timeout=8,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AdapterError(f"Не удалось передать команду сторожу: {exc}") from exc
+            if result.returncode:
+                raise AdapterError(result.stderr.strip() or "Не удалось задать режим сторожа.")
+            label = "принудительный прокси Mihomo" if mode == "proxy" else "AdGuard с резервом Mihomo"
             return {
-                "ok": True,
-                "action": "status",
-                "location": location,
-                "speed_mbps": speed,
-                "result": f"location={location}; speed={speed} Mbps" if speed != "unavailable" else f"location={location}; speed=unavailable",
+                "ok": True, "action": action,
+                "result": f"Задан режим «{label}». Сторож применит его в ближайшем цикле. "
+                          "Текущий маршрут показывает /status.",
+            }
+
+        if action in {"speed", "status"}:
+            route = self._client_route()
+            payload = {**payload, "_route": route}
+
+        if action == "status":
+            channels = {}
+            sections = []
+            for name, title in (("AdGuard", "Туннель AdGuard"), ("Mihomo", "Прокси Mihomo")):
+                raw = self._run_bash("status", {"_route": name})
+                location, _, speed = raw.rpartition("|")
+                channels[name] = {"location": location, "speed_mbps": speed}
+                where = location if location and location != "unavailable" else "нет данных"
+                rate = f"{speed} Мбит/с" if speed and speed != "unavailable" else "нет данных"
+                sections.append(f"{title}\nВнешний IP и локация: {where}\nЗагрузка: {rate}")
+            route = self._client_route()
+            selected = (route or "AdGuard").split(" | ", 1)[0].split(" (", 1)[0]
+            current = channels.get(selected, {"location": "unavailable", "speed_mbps": "unavailable"})
+            return {
+                "ok": True, "action": "status", **current, "channels": channels,
+                "client_route": route,
+                "result": "\n\n".join([self._run_bash("watchdog", {}), *sections]),
             }
 
         if action == "connect":

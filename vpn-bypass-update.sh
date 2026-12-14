@@ -147,39 +147,53 @@ setup_infrastructure() {
     fi
 }
 
+# Validate before touching the live set. ipset swap keeps readers on a complete set.
+replace_ranges() (
+    set -o pipefail
+    local source=$1 staging="vpngw_tmp_${BASHPID}"
+    sudo ipset create "$staging" hash:net maxelem 300000 timeout "$IPSET_TIMEOUT" || exit 1
+    trap 'sudo ipset destroy "$staging"' EXIT
+    python3 - "$source" "$staging" <<'PYNET' | sudo ipset restore || exit 1
+import ipaddress
+import sys
+
+seen = set()
+with open(sys.argv[1], encoding="ascii") as ranges:
+    for line in ranges:
+        value = line.strip()
+        if not value:
+            continue
+        if "/" not in value:
+            raise ValueError("expected IPv4 CIDR")
+        network = ipaddress.IPv4Network(value)
+        if network.prefixlen == 0:
+            raise ValueError("unexpected default route")
+        if network not in seen:
+            print("add", sys.argv[2], network)
+            seen.add(network)
+if not seen:
+    raise ValueError("empty IPv4 range list")
+PYNET
+    sudo ipset swap "$staging" "$IPSET_NAME"
+)
+
 update_ips() {
-    debug_log "Updating IP ranges..." "BYPASS"
-    
-    # 1. Попытка скачать свежие данные
-    # Добавлен флаг -L (редирект) и -4 (IPv4) для стабильности на RPi4
-    local raw_data
-    raw_data=$(timeout 60s curl -sL4 --interface "$NET_IF" "$SOURCE_URL")
-    
-    if [ -n "$raw_data" ] && [[ "$raw_data" == *"/"* ]]; then
-        local count
-        count=$(echo "$raw_data" | grep -c '/')
-        # Сохраняем резервную копию на флешку
-        echo "$raw_data" > "$IPSET_CACHE"
-        
-        # Обновляем ipset в памяти
-        {
-            echo "flush $IPSET_NAME"
-            while IFS= read -r network; do
-                printf 'add %s %s\n' "$IPSET_NAME" "$network"
-            done <<< "$raw_data"
-        } | sudo ipset restore
-        
-        debug_log "Success: Downloaded $count ranges from $SOURCE_URL." "BYPASS"
-        debug_log "Update successful. Cache updated." "BYPASS"
+    local download
+    download=$(mktemp -- "${IPSET_CACHE}.XXXXXX") || return 1
+    if timeout 60s curl -q -4 -fsSL --proxy '' --interface "if!$NET_IF" "$SOURCE_URL" -o "$download" &&
+        replace_ranges "$download"; then
+        mv -f -- "$download" "$IPSET_CACHE" || { rm -f -- "$download"; return 1; }
+        debug_log "IP ranges and cache updated." "BYPASS"
         return 0
     fi
+    rm -f -- "$download"
 
     # 2. Если скачать не удалось — проверяем память
     debug_log "ERROR: Download failed. Checking alternatives..." "BYPASS"
     local current_entries
     current_entries=$(sudo ipset list "$IPSET_NAME" | grep "Number of entries" | awk '{print $4}' || echo 0)
 
-    if [ "$current_entries" -gt 100 ]; then
+    if [ "$current_entries" -gt 0 ]; then
         debug_log "Alternative: Keeping $current_entries entries already present in RAM." "BYPASS"
         send_tg "[$SYSTEM_NAME] ⚠️ Не удалось обновить RU-IP. Использую текущую базу из памяти ($current_entries записей)."
         return 0
@@ -192,9 +206,7 @@ update_ips() {
         cache_count=$(grep -c '/' "$IPSET_CACHE")
         cache_date=$(date -r "$IPSET_CACHE" "+%d.%m.%Y %H:%M")
         
-        while IFS= read -r network; do
-            printf 'add %s %s\n' "$IPSET_NAME" "$network"
-        done < "$IPSET_CACHE" | sudo ipset restore
+        replace_ranges "$IPSET_CACHE" || return 1
         
         debug_log "Alternative success: Loaded $cache_count ranges from disk cache (dated $cache_date)." "BYPASS"
         send_tg "[$SYSTEM_NAME] ‼️ База не скачана. Загружен кэш с флешки от $cache_date ($cache_count записей)."
@@ -209,11 +221,16 @@ update_ips() {
 
 
 # --- ИСПОЛНЕНИЕ ---
-setup_infrastructure
+if ! setup_infrastructure; then
+    debug_log "ERROR: Infrastructure setup failed."
+    exit 1
+fi
 
 # Если вызван с параметром 'force' или список пуст — обновляем базу
 ENTRIES=$(sudo ipset list "$IPSET_NAME" | grep "Number of entries" | awk '{print $4}' || echo 0)
 if [ "$ENTRIES" -eq 0 ] || [ "$1" == "force" ]; then
-    update_ips
+    if ! update_ips; then
+        exit 1
+    fi
 fi
 

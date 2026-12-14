@@ -13,6 +13,10 @@ notice=$(printf 'Доступно обновление AdGuard VPN CLI до ве
     extract_adguard_update_notice)
 [[ "$notice" == "Доступно обновление AdGuard VPN CLI до версии 2.0" ]]
 
+notice=$(printf 'Новая версия доступна: обновления можно скачать с URL, который not available сейчас\n' |
+    extract_adguard_update_notice)
+[[ "$notice" == "Новая версия доступна: обновления можно скачать с URL, который not available сейчас" ]]
+
 for current_output in \
     "No update is available" \
     "Client is up-to-date" \

@@ -85,21 +85,6 @@ send_alert() {
 
 
 # --- ФУНКЦИИ ПРОВЕРКИ ---
-check_geo() {
-    local geo_raw g_status g_country g_ip
-    geo_raw=$(timeout 15s curl -sL --interface "$VPN_IF" "http://ip-api.com/line/?fields=status,countryCode,query" | tr -d '\r')
-    g_status=$(echo "$geo_raw" | sed -n '1p')
-    g_country=$(echo "$geo_raw" | sed -n '2p' | tr '[:lower:]' '[:upper:]')
-    g_ip=$(echo "$geo_raw" | sed -n '3p')
-
-    if [ "$g_status" = "success" ] && [ -n "$g_country" ]; then
-        debug_log "External IP: [$g_ip], Geo: [$g_country]"
-        echo "$g_country"
-        return 0
-    fi
-    return 1
-}
-
 check_internet() {
     debug_log "Starting connectivity check..."
 
@@ -179,7 +164,7 @@ try_connect_queue() {
     # Если висит флаг авторизации, сокращаем очередь до 1-й приоритетной локации
     if [ -f "$AUTH_FLAG" ]; then
         debug_log "Auth pending. Skipping connect, calling helper..."
-        "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&-
+        "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&- 9>&-
         local auth_status=$?
         
         if [ $auth_status -eq 0 ]; then
@@ -219,7 +204,7 @@ try_connect_queue() {
             debug_log "CRITICAL: Auth/Account error detected!"
             
             # Вызываем хелпер авторизации
-            "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&-
+            "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&- 9>&-
             local auth_status=$?
             
             if [ $auth_status -eq 0 ]; then
@@ -231,7 +216,7 @@ try_connect_queue() {
                 HEALTH_STATUS=$?
                 if [[ "$HEALTH_STATUS" -eq 0 ]]; then
                     # Если успех - формируем отчет и выходим (как при обычном успехе)
-                    ACTUAL_ISO=$(check_geo)
+                    ACTUAL_ISO=$(check_geo "$VPN_IF")
                     if [[ "$ACTUAL_ISO" != "$LOC" ]]; then
                         debug_log "Connected traffic is in $ACTUAL_ISO, expected $LOC. Retrying."
                         continue
@@ -257,7 +242,7 @@ try_connect_queue() {
         
         # 5. Проверка результата
         if check_internet; then
-            ACTUAL_ISO=$(check_geo)
+            ACTUAL_ISO=$(check_geo "$VPN_IF")
             if [[ "$ACTUAL_ISO" != "$LOC" ]]; then
                 debug_log "Connected traffic is in $ACTUAL_ISO, expected $LOC. Retrying."
                 continue
@@ -299,7 +284,7 @@ check_temp_health
 # 0. Если мы в режиме ожидания авторизации — не проверяем интернет, сразу к хелперу
 if [ -f "$AUTH_FLAG" ]; then
     debug_log "System in AUTH_WAIT mode. Checking helper..."
-    if ! "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&-; then
+    if ! "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&- 9>&-; then
         exit 0
     fi
 fi
@@ -313,12 +298,12 @@ if [[ "$HEALTH_STATUS" -eq 0 ]]; then
     if [ -f "$AUTH_FLAG" ]; then 
         # Вызываем хелпер — он увидит статус 'connected', удалит флаг, 
         # убьет фоновый процесс login и очистит adguard_auth.tmp 
-        "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&- 
+        "$MAIN_SH_DIR/vpn-auth-helper.sh" 8>&- 9>&-
     fi
 
 
     if [ "$CHECK_PRIORITY" = false ]; then
-        ACTUAL_ISO=$(check_geo 2>/dev/null || printf 'unknown')
+        ACTUAL_ISO=$(check_geo "$VPN_IF" 2>/dev/null || printf 'unknown')
         inc_stat "cnt_success"
         debug_log "System is ${CLR_GRN}healthy${CLR_RST}. ISO: [$ACTUAL_ISO]"
         exit 0
@@ -348,7 +333,7 @@ if [[ "$HEALTH_STATUS" -eq 10 ]]; then
     check_internet
     HEALTH_STATUS=$?
     if [[ "$HEALTH_STATUS" -eq 0 ]]; then
-        ACTUAL_ISO=$(check_geo 2>/dev/null || printf 'unknown')
+        ACTUAL_ISO=$(check_geo "$VPN_IF" 2>/dev/null || printf 'unknown')
         inc_stat "cnt_success"
         debug_log "System recovered after WAN wait. ISO: [$ACTUAL_ISO]"
         if [ "$CHECK_PRIORITY" = false ]; then

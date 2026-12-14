@@ -26,12 +26,15 @@ EOF
 
 cat > "$TEST_DIR/curl" <<'EOF'
 #!/usr/bin/env bash
+[[ " $* " == *" -4 "* ]] || exit 91
+[[ " $* " == *" --interface if!"* ]] || exit 92
+[[ " $* " == *" --proxy  "* ]] || exit 93
 count_file="${FAKE_CURL_COUNT_FILE:?}"
 count=$(cat "$count_file" 2>/dev/null || echo 0)
 count=$((count + 1))
 echo "$count" > "$count_file"
 if (( count >= ${FAKE_CURL_SUCCESS_AFTER:-1} )); then
-    printf '200'
+    printf '%s' "${FAKE_HTTP_STATUS:-200}"
     exit 0
 fi
 printf '000'
@@ -40,6 +43,7 @@ EOF
 
 cat > "$TEST_DIR/ping" <<'EOF'
 #!/usr/bin/env bash
+[[ " $* " == *" -4 "* ]] || exit 91
 count_file="${FAKE_PING_COUNT_FILE:?}"
 count=$(cat "$count_file" 2>/dev/null || echo 0)
 count=$((count + 1))
@@ -61,6 +65,14 @@ if check_vpn_connectivity tun0; then
     printf 'Expected repeated VPN probes to fail\n' >&2
     exit 1
 fi
+
+export FAKE_CURL_SUCCESS_AFTER=1 FAKE_HTTP_STATUS=503
+if check_vpn_connectivity tun0; then
+    echo "HTTP 503 must fail the VPN probe" >&2
+    exit 1
+fi
+unset FAKE_HTTP_STATUS
+export FAKE_CURL_SUCCESS_AFTER=99
 
 export FAKE_PING_COUNT_FILE="$TEST_DIR/ping-count"
 export FAKE_PING_SUCCESS_AFTER=2

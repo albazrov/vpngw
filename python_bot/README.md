@@ -6,6 +6,7 @@ This is the Telegram bot for the current release. The service runs as `vpngw-bot
 
 - `/start` and `/menu`: show the VPN location and status menu.
 - `/status`: report the GeoIP city/country observed through the active tunnel and measure download speed using the first configured profile.
+- `/proxy` and `/auto` select forced Mihomo or automatic AdGuard with Mihomo fallback. These commands require an administrator and a running failover service. See the [routing runbook](../docs/runbooks/mihomo-failover.md#ручное-управление-из-telegram).
 - `/speed`: choose a configured speed-test service.
 - `/speedadd <id> <name> <https-url> <connect-timeout> <max-time>`: add a speed-test service as an administrator. The name is one word.
 - Menu buttons switch to the fixed VPN locations or run status/speed checks. Long operations show progress and then update the same message.
@@ -33,7 +34,7 @@ From the deployed checkout on the Pi:
 sudo /home/pi/app/vpngw/tools/pi-bot-deploy-commands.sh
 ```
 
-The script installs and enables the Python systemd unit, updates the root recovery/logging scripts, installs the sudoers allowlist, fixes the runtime directory and SQLite permissions, and restarts `vpngw-bot.service`. It does not change the VPN location. The service runs as `vpngw-bot`; only the switch helper runs as root.
+The script installs and enables the Python systemd unit, updates the root recovery/logging scripts, installs the sudoers allowlist, fixes the runtime directory and SQLite permissions, and restarts `vpngw-bot.service`. It does not change the VPN location. The service runs as `vpngw-bot`; the location switch and routing mode commands use fixed sudoers entries. The script restarts the failover service if it is already active.
 
 ## Operations
 

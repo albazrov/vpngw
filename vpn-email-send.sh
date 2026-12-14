@@ -44,7 +44,7 @@ ENCODED_SUBJECT=$(echo -n "$RAW_SUBJECT" | base64 | tr -d '\n')
 SUBJECT="=?UTF-8?B?${ENCODED_SUBJECT}?="
 
 # Отправка через msmtp по проверенной и рабочей схеме
-if echo -e "From: $FROMTEXT <$FROM>\nTo: $TO\nSubject: $SUBJECT\n\n$MESSAGE" | msmtp -C "$MSMTP_CONF" -a "$MSMTP_ACC" al.bazrov@yandex.ru tunmonitor@gmail.com; then
+if echo -e "From: $FROMTEXT <$FROM>\nTo: $TO\nSubject: $SUBJECT\n\n$MESSAGE" | msmtp --source-ip=0.0.0.0 -C "$MSMTP_CONF" -a "$MSMTP_ACC" al.bazrov@yandex.ru tunmonitor@gmail.com; then
     log_message "Success sent to mail boxes" "EMAIL-SEND"
     exit 0
 else

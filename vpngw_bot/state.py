@@ -142,4 +142,9 @@ class BotState:
             }
 
     def update_job_status(self, job_id: str, status: str, result: str | None = None) -> None:
-        self.save_job(job_id, self.get_job(job_id)["action"], self.get_job(job_id)["payload"], status, result) if self.get_job(job_id) else None
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET status = ?, result = ? WHERE job_id = ?",
+                (status, result, job_id),
+            )
+            conn.commit()

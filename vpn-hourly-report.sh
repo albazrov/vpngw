@@ -57,14 +57,10 @@ TIME_NOW=$(date "+%H:%M")
 TIME_RANGE="$(date -d '1 hour ago' '+%H:00') - $(date '+%H:00')"
 
 # --- ВСТРОЕННЫЙ ВАШ НАДЕЖНЫЙ БЛОК ГЕО-ДАННЫХ ---
-GEO_RAW=$(timeout 15s curl -sL --interface "$VPN_IF" "http://ip-api.com/line/?fields=status,countryCode,query" | tr -d '\r')
-
-G_STATUS=$(echo "$GEO_RAW" | sed -n '1p')
-if [ "$G_STATUS" = "success" ]; then
-    CUR_ISO=$(echo "$GEO_RAW" | sed -n '2p' | tr '[:lower:]' '[:upper:]')
-    CUR_IP=$(echo "$GEO_RAW" | sed -n '3p')
+if GEO_RAW=$(check_geo "$VPN_IF" exit); then
+    IFS='|' read -r CUR_ISO CUR_IP <<< "$GEO_RAW"
 else
-    CUR_IP="offline"
+    CUR_IP="unknown"
     CUR_ISO="??"
 fi
 # -----------------------------------------------
@@ -110,7 +106,8 @@ fi
 if should_send "$REPORT_TO_TG" "$REPORT_TG_INTERVAL" "$TG_LAST_SEND_FILE"; then
     REPORT="🖥 *$SYSTEM_NAME* | 📊 *Отчет за $REPORT_TG_INTERVAL мин*
 📅 $DATE_NOW | 🕒 $TIME_NOW
-🌐 *VPN:* $CUR_IP ($CUR_ISO)
+🌐 *AdGuard:* $CUR_IP ($CUR_ISO)
+$(get_vpn_watchdog_report)
 --------------------------
 📊 *Статистика:*
 🔑 Статус аккаунта: *$AUTH_STATE*
@@ -133,10 +130,13 @@ if should_send "$REPORT_TO_TG" "$REPORT_TG_INTERVAL" "$TG_LAST_SEND_FILE"; then
 
     ADG_STATUS_OUTPUT=$(timeout 15s "$ADG_BIN" status 2>&1 || true)
     if ADG_UPDATE_NOTICE=$(printf '%s\n' "$ADG_STATUS_OUTPUT" | extract_adguard_update_notice); then
-        send_tg "⬆️ *[$SYSTEM_NAME]* AdGuard VPN CLI сообщает о доступном обновлении:
+        if send_tg "⬆️ *[$SYSTEM_NAME]* AdGuard VPN CLI сообщает о доступном обновлении:
 
-$ADG_UPDATE_NOTICE"
-        log_message "AdGuard VPN CLI update notification sent." "REPORT"
+$ADG_UPDATE_NOTICE"; then
+            log_message "AdGuard VPN CLI update notification queued." "REPORT"
+        else
+            log_message "ERROR: AdGuard VPN CLI update notification queue failed." "REPORT"
+        fi
     fi
 fi
 

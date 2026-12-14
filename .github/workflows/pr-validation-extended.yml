@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   lint-shell:
@@ -80,12 +79,13 @@ jobs:
           bash tests/test_telegram_token_argv.sh
           bash tests/test_runtime_directory_permissions.sh
           bash tests/test_speed_test_http_status.sh
+          bash tests/test_geo.sh
           bash tests/test_vpn_runtime_locks.sh
           bash tests/test_adguard_update_notice.sh
           bash tests/test_connectivity_confirmation.sh
 
       - name: Run Python bot tests
-        run: python -m pytest -q python_bot/tests
+        run: python -m pytest -q python_bot/tests tests
 
   smoke-tests:
     name: Smoke tests
@@ -94,11 +94,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Smoke validation placeholder
+      - name: Validate failover service
         run: |
-          echo "Smoke test placeholder"
-          echo "Validate minimal workflow: status check, reconnection flow, auth-required path simulation."
-          exit 0
+          sudo install -D -m 0755 vpn-failover.py /usr/local/bin/vpngw/vpn-failover.py
+          systemd-analyze verify deploy/vpngw-failover.service
 
   integration-tests:
     name: Integration tests
@@ -107,14 +106,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Integration validation placeholder
+      - name: Exercise transparent failover in isolated network namespaces
         run: |
-          echo "Integration tests placeholder"
-          echo "Simulate interaction manager + bot + recovery logic using fake adguardvpn-cli and fake network calls."
-          exit 0
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2
+          sudo unshare --net python3 tests/failover_network.py
 
   final-check:
     name: Final PR gate
+    permissions:
+      issues: write
     if: ${{ always() }}
     needs:
       - lint-shell
@@ -147,8 +148,8 @@ jobs:
               'Проверено:',
               '- shell validation',
               '- shell regression tests',
-              '- smoke tests placeholder',
-              '- integration tests placeholder',
+              '- smoke tests',
+              '- network namespace integration tests',
               '',
               'Следующим шагом является review-agent / human review и закрытие замечаний.'
             ].join('\n');

@@ -29,15 +29,21 @@ else
     exit 1
 fi
 
-MESSAGE="$1"
+MESSAGE="${1:-}"
 umask 077
-install -d -o root -g root -m 0700 -- "$QUEUE_DIR"
+install -d -o root -g root -m 0700 -- "$QUEUE_DIR" || exit 1
 
-# 1. Если передано сообщение — сохраняем его в новый уникальный файл
-if [ -n "$MESSAGE" ]; then
-    # Имя файла — метка времени в наносекундах для уникальности
-    echo "$MESSAGE" > "$QUEUE_DIR/msg_$(date +%s%N).tmp"
+# Publish the complete message before trying to acquire the sender lock.
+if [[ -n $MESSAGE ]]; then
+    pending=$(mktemp "$QUEUE_DIR/.pending.XXXXXXXX") || exit 1
+    if ! printf '%s\n' "$MESSAGE" > "$pending" ||
+        ! mv -- "$pending" "$QUEUE_DIR/msg_$(date +%s%N)_${pending##*.}.tmp"; then
+        rm -f -- "$pending"
+        exit 1
+    fi
 fi
+exec 7>"$QUEUE_DIR/.send.lock" || exit 1
+flock -n 7 || exit 0
 
 # 2. Перебираем файлы по timestamp в имени; отсутствующие matches дают пустой список
 shopt -s nullglob
@@ -45,9 +51,13 @@ msg_files=("$QUEUE_DIR"/*.tmp)
 (( ${#msg_files[@]} > 0 )) || exit 0
 
 for msg_file in "${msg_files[@]}"; do
+    [[ -f "$msg_file" ]] || continue
     REQUEST_FILE=$(mktemp "$QUEUE_DIR/.request.XXXXXX")
-    jq -Rs --arg chat_id "$TG_CHAT_ID" --arg mode "Markdown" \
-        '{chat_id: $chat_id, text: ., parse_mode: $mode}' < "$msg_file" > "$REQUEST_FILE"
+    if ! jq -Rs --arg chat_id "$TG_CHAT_ID" --arg mode "Markdown" \
+        '{chat_id: $chat_id, text: ., parse_mode: $mode}' < "$msg_file" > "$REQUEST_FILE"; then
+        rm -f "$REQUEST_FILE"
+        continue
+    fi
 
     http_code=$(telegram_api_curl sendMessage -s -4 -o /dev/null -w "%{http_code}" \
         --connect-timeout 5 --max-time 10 \

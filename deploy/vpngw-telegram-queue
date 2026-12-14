@@ -1,0 +1,2 @@
+# Retry queued monitoring notifications after a temporary network outage.
+* * * * * root /usr/local/bin/vpngw/vpn-tg-send.sh

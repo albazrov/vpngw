@@ -26,6 +26,7 @@ ROOT_SCRIPTS=(
   vpn-auth-helper.sh
   vpn-bypass-update.sh
   vpn-email-send.sh
+  vpn-failover.py
   vpn-functions.sh
   vpn-hourly-report.sh
   vpn-hw-check.sh
@@ -93,10 +94,24 @@ elif [[ "$existing_admin_ids_set" == true ]]; then
 else
   admin_chat_ids="$allowed_chat_ids"
 fi
-if [[ -n "${TG_TOKEN:-}" ]]; then
+existing_token=""
+if [[ -f /etc/vpngw-bot.env ]]; then
+  existing_token=$(read_bot_env_value TG_TOKEN) || true
+fi
+replace_bot_env=false
+[[ -v TG_TOKEN ]] && replace_bot_env=true
+[[ -v TG_ALLOWED_CHAT_IDS ]] && replace_bot_env=true
+[[ -v TG_ADMIN_CHAT_IDS ]] && replace_bot_env=true
+
+if [[ "$replace_bot_env" == true ]]; then
+  bot_token="${TG_TOKEN:-$existing_token}"
+  if [[ -z "$bot_token" ]]; then
+    echo "TG_TOKEN is required to update the bot environment file." >&2
+    exit 1
+  fi
   install -o root -g vpngw-bot -m 0640 /dev/null /etc/vpngw-bot.env
   cat > /etc/vpngw-bot.env <<EOF
-TG_TOKEN="${TG_TOKEN}"
+TG_TOKEN="${bot_token}"
 TG_ALLOWED_CHAT_IDS="${allowed_chat_ids}"
 TG_ADMIN_CHAT_IDS="${admin_chat_ids}"
 VPNGW_CONFIG="/etc/vpngw-bot.conf"
@@ -139,7 +154,16 @@ for database in /var/lib/vpngw/bot_state.db /var/lib/vpngw/bot_queue.db; do
 done
 
 install -o root -g root -m 0644 /home/pi/app/vpngw/python_bot/systemd/vpngw-bot.service /etc/systemd/system/vpngw-bot.service
+if systemctl cat vpn-tg-bot.service >/dev/null 2>&1; then
+  systemctl disable --now vpn-tg-bot.service
+  rm -f /etc/systemd/system/vpn-tg-bot.service \
+    /etc/systemd/system/multi-user.target.wants/vpn-tg-bot.service
+fi
+rm -f /usr/local/bin/vpngw/vpn-tg-bot.sh
 systemctl daemon-reload
+if systemctl is-active --quiet vpngw-failover.service; then
+  systemctl try-restart vpngw-failover.service
+fi
 systemctl enable vpngw-bot.service
 systemctl stop vpngw-bot.service 2>/dev/null || true
 systemctl restart vpngw-bot.service
@@ -149,6 +173,16 @@ CRON_CURRENT=$(mktemp /tmp/vpngw-root-crontab.XXXXXX)
 CRON_UPDATED=$(mktemp /tmp/vpngw-root-crontab-updated.XXXXXX)
 trap 'rm -f "$CRON_CURRENT" "$CRON_UPDATED"' EXIT
 if crontab -l > "$CRON_CURRENT" 2>/dev/null; then
+  if awk '
+    index($0, "/usr/local/bin/vpngw/") &&
+    !index($0, "2>&1 | systemd-cat") { bad=1 }
+    END { exit bad }
+  ' "$CRON_CURRENT"; then
+    :
+  else
+    echo "Refusing deployment: each vpngw cron entry must use 2>&1 | systemd-cat." >&2
+    exit 1
+  fi
   awk '
     index($0, "/usr/local/bin/vpngw/") &&
     index($0, "| systemd-cat") &&
