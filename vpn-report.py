@@ -75,7 +75,7 @@ def plural(number, singular, few, many):
 
 
 def render(stats, now, interval, system, ip, country, auth, cpu, ram, ram_pct, disk,
-           disk_pct, ipset):
+           disk_pct, ipset, cache_count="н/д"):
     end = now // 60 * 60
     start = end - interval * 60
     passed, checks, reconnects, transitions, samples, speeds, latest = summarize(stats, start, end)
@@ -125,7 +125,7 @@ def render(stats, now, interval, system, ip, country, auth, cpu, ram, ram_pct, d
         f"Аккаунт AdGuard · {auth} · CPU · {cpu} °C\n"
         f"RAM доступно · {ram} МБ ({ram_pct}%)\n"
         f"Диск логов свободен · {disk} ({disk_pct}%)\n"
-        f"База RU-IP · {ipset} записей · Аптайм · {uptime // 60} ч {uptime % 60:02d} мин"
+        f"База RU-IP · подсетей в работе {ipset} · в кэше {cache_count}\nАптайм · {uptime // 60} ч {uptime % 60:02d} мин"
     )
 
 

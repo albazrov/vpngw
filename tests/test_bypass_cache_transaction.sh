@@ -7,7 +7,8 @@ source "$ROOT_DIR/vpn-bypass-update.sh"
 
 TEST_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TEST_DIR"' EXIT
-IPSET_NAME=live
+IPSET_NAME=dns
+RU_FEED_SET=live
 IPSET_TIMEOUT=90
 NET_IF=eth-test
 SOURCE_URL=https://example.invalid/ranges
@@ -60,13 +61,13 @@ assert_transaction() (
     local expected_exit=$5 expected_live=$6 expected_cache=$7 expected_staged=${8:-}
     local sets="$case_dir/sets" IPSET_CACHE="$case_dir/cache" result=0
     mkdir -p "$sets"
-    printf '%s\n' "$old_range" > "$sets/$IPSET_NAME"
+    printf '%s\n' "$old_range" > "$sets/$RU_FEED_SET"
     printf '%s\n' "$old_range" > "$IPSET_CACHE"
     printf '0\n' > "$case_dir/swap_count"
 
     update_ips > "$case_dir/output" 2>&1 || result=$?
     local staging=("$sets"/vpngw_tmp_*) downloads=("$IPSET_CACHE".*)
-    if [[ $result != "$expected_exit" || $(<"$sets/$IPSET_NAME") != "$expected_live" ||
+    if [[ $result != "$expected_exit" || $(<"$sets/$RU_FEED_SET") != "$expected_live" ||
           $(<"$IPSET_CACHE") != "$expected_cache" || ${#downloads[@]} != 0 ]]; then
         printf 'Unexpected result for %s (status %d)\n' "$1" "$result" >&2
         cat "$case_dir/output" >&2
@@ -88,18 +89,36 @@ assert_cache_after_download_failure() (
     local sets="$case_dir/sets" IPSET_CACHE="$case_dir/cache" result=0 fail_rollback=0
     mkdir -p "$sets"
     printf '0\n' > "$case_dir/swap_count"
-    : > "$sets/$IPSET_NAME"
+    : > "$sets/$RU_FEED_SET"
     printf '%s\n' "$cached_ranges" > "$IPSET_CACHE"
     # Simulate the download failing before it can populate the temporary file.
     timeout() { return 7; }
 
     update_ips > "$case_dir/output" 2>&1 || result=$?
     local staging=("$sets"/vpngw_tmp_*) downloads=("$IPSET_CACHE".*)
-    [[ $result == "$expected_exit" && $(<"$sets/$IPSET_NAME") == "$expected_live" ]]
+    [[ $result == "$expected_exit" && $(<"$sets/$RU_FEED_SET") == "$expected_live" ]]
     [[ $(<"$IPSET_CACHE") == "$cached_ranges" && ${#staging[@]} == 0 && ${#downloads[@]} == 0 ]]
     grep -Fq "$expected_alert" "$case_dir/alerts"
 )
 
 assert_cache_after_download_failure valid_cache "$old_range" 0 "$old_range" 'Загружен кэш'
 assert_cache_after_download_failure invalid_cache invalid-cache 1 '' 'База RU-IP недоступна!'
+test_boot_and_refresh() (
+    local case_dir="$TEST_DIR/boot" STATS_DIR="$TEST_DIR/boot"
+    local sets="$case_dir/sets" IPSET_CACHE="$case_dir/cache"
+    local download_content=$new_range fail_rename=0 fail_rollback=0
+    mkdir -p "$sets"
+    printf '0\n' > "$case_dir/swap_count"
+    printf '203.0.113.8\n' > "$sets/$IPSET_NAME"
+    : > "$sets/$RU_FEED_SET"
+    printf '%s\n' "$old_range" > "$IPSET_CACHE"
+    refresh_ranges ""
+    [[ $(<"$sets/$RU_FEED_SET") == "$old_range" && -f $STATS_DIR/ru-feed.initialized ]]
+    refresh_ranges ""
+    [[ $(<"$case_dir/swap_count") == 1 ]]
+    refresh_ranges force
+    [[ $(<"$sets/$RU_FEED_SET") == "$new_range" && $(<"$IPSET_CACHE") == "$new_range" ]]
+    [[ $(<"$sets/$IPSET_NAME") == 203.0.113.8 ]]
+)
+test_boot_and_refresh
 echo "Bypass cache transaction tests passed"

@@ -108,7 +108,8 @@ These internal addresses are operator-provided and not independently verified.
 | `HOME_NET` | `192.168.1.0/24` | Home subnet exemption |
 | `TABLE` | `no-vpn-ru` | Policy routing table |
 | `MARK` | `0x371` | Firewall packet mark |
-| `IPSET_NAME` | `updateru` | IP set used by bypass rules |
+| `IPSET_NAME` | `updateru` | dnsmasq IPv4 set used by bypass rules |
+| `RU_FEED_SET` | `vpngw_ru_feed` (default) | Dedicated IPdeny IPv4 prefix set, restored from cache on first run after boot and replaced on feed refresh |
 | `IPSET_TIMEOUT` | `172800` seconds | Two days |
 | `SOURCE_URL` | `https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone` | IP range feed |
 | `CHECK_TARGETS` | `1.1.1.1`, `8.8.8.8`, `google.com`, `cloudflare.com` | Connectivity targets |
@@ -155,7 +156,7 @@ The following was supplied as output of `sudo crontab -l`; `MAILTO=""` disables 
 | Every 15 minutes | `/usr/local/bin/vpngw/vpn-bypass-update.sh \| systemd-cat -t BYPASS-UPDATE` | Routing/IP set infrastructure check; script has nonblocking lock |
 | At reboot, after 45 seconds | `sleep 45 && /usr/local/bin/vpngw/adguardvpn-starter.sh reboot_event \| systemd-cat -t STARTER` | Recovery after boot |
 | Daily at 03:00 | `/usr/local/bin/vpngw/vpn-loc-update.sh \| systemd-cat -t LOC-UPDATE` | Refresh location cache |
-| Daily at 02:00 | `/usr/local/bin/vpngw/vpn-bypass-update.sh force \| systemd-cat -t BYPASS-UPDATE` | Force IP feed refresh; may exit if another bypass update holds lock |
+| Daily at 02:00 | `/usr/local/bin/vpngw/vpn-bypass-update.sh force \| systemd-cat -t BYPASS-UPDATE` | Force IP feed refresh; waits for an active bypass update to finish |
 
 The Telegram bot is not listed in this crontab; it is supervised by `vpngw-bot.service`. Manual bot reconnects and minute-by-minute starter recovery share `/dev/shm/vpn_stats/vpn-switch.lock`; the competing operation fails explicitly while a switch is in progress.
 
