@@ -294,7 +294,7 @@ fi
 REPORT_HEALTHY=0
 REPORT_RECONNECTS=0
 # Invoked by the EXIT trap.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 record_adguard_run() {
     local completed
     completed=$(date +%s)
