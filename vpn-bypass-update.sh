@@ -6,44 +6,6 @@
 # vpn-bypass-update.sh
 
 
-# --- ПОДКЛЮЧЕНИЕ ПЕРЕМЕННЫХ И ДОПОЛНИТЕЛЬНЫЕ ФУНКЦИИ ---
-CONF_FILE="/etc/vpn-gw.conf"
-
-if [ -f "$CONF_FILE" ]; then
-    # shellcheck disable=SC1090
-    source "$CONF_FILE"
-else
-    echo "[ERROR] Config file $CONF_FILE not found!" >&2
-    exit 1
-fi
-
-# Динамически подключаем библиотеку функций, используя переменную пути из конфига
-FUNCTIONS_LIB="${VPNGW_FUNCTIONS:-$MAIN_SH_DIR/vpn-functions.sh}"
-if [ -f "$FUNCTIONS_LIB" ]; then
-    # shellcheck disable=SC1090
-    source "$FUNCTIONS_LIB"
-else
-    echo "Ошибка: Библиотека функций $FUNCTIONS_LIB не найдена!" >&2
-    exit 1
-fi
-# ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___
-
-if ! ensure_stats_dir; then
-    printf 'Unsafe or missing stats directory: %s (expected root:root 0700)\n' "$STATS_DIR" >&2
-    exit 1
-fi
-
-# Локальные переменные для защиты от запуска нескольких копий
-LOCK_FILE="/dev/shm/vpn-bypass-update.lock"
-DEBUG=true
-
-# --- БЛОКИРОВКА ПАРАЛЛЕЛЬНОГО ЗАПУСКА ---
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    log_message "Skip: script already running." "BYPASS"
-    exit 0
-fi
-
 # --- ВНУТРЕННИЕ ФУНКЦИИ ---
 # функция log_message определена в "vpn-functions.sh"
 debug_log() { $DEBUG && log_message "DEBUG: $1" "BYPASS"; }
@@ -233,17 +195,60 @@ update_ips() {
 }
 
 
-# --- ИСПОЛНЕНИЕ ---
-if ! setup_infrastructure; then
-    debug_log "ERROR: Infrastructure setup failed."
-    exit 1
-fi
+main() {
+    # --- ПОДКЛЮЧЕНИЕ ПЕРЕМЕННЫХ И ДОПОЛНИТЕЛЬНЫЕ ФУНКЦИИ ---
+    CONF_FILE="/etc/vpn-gw.conf"
 
-# Если вызван с параметром 'force' или список пуст — обновляем базу
-ENTRIES=$(sudo ipset list "$IPSET_NAME" | grep "Number of entries" | awk '{print $4}' || echo 0)
-if [ "$ENTRIES" -eq 0 ] || [ "$1" == "force" ]; then
-    if ! update_ips; then
+    if [ -f "$CONF_FILE" ]; then
+        # shellcheck disable=SC1090
+        source "$CONF_FILE"
+    else
+        echo "[ERROR] Config file $CONF_FILE not found!" >&2
         exit 1
     fi
-fi
 
+    # Динамически подключаем библиотеку функций, используя переменную пути из конфига
+    FUNCTIONS_LIB="${VPNGW_FUNCTIONS:-$MAIN_SH_DIR/vpn-functions.sh}"
+    if [ -f "$FUNCTIONS_LIB" ]; then
+        # shellcheck disable=SC1090
+        source "$FUNCTIONS_LIB"
+    else
+        echo "Ошибка: Библиотека функций $FUNCTIONS_LIB не найдена!" >&2
+        exit 1
+    fi
+    # ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___ ___
+
+    if ! ensure_stats_dir; then
+        printf 'Unsafe or missing stats directory: %s (expected root:root 0700)\n' "$STATS_DIR" >&2
+        exit 1
+    fi
+
+    # Локальные переменные для защиты от запуска нескольких копий
+    LOCK_FILE="/dev/shm/vpn-bypass-update.lock"
+    DEBUG=true
+
+    # --- БЛОКИРОВКА ПАРАЛЛЕЛЬНОГО ЗАПУСКА ---
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log_message "Skip: script already running." "BYPASS"
+        exit 0
+    fi
+
+    # --- ИСПОЛНЕНИЕ ---
+    if ! setup_infrastructure; then
+        debug_log "ERROR: Infrastructure setup failed."
+        exit 1
+    fi
+
+    # Если вызван с параметром 'force' или список пуст — обновляем базу
+    ENTRIES=$(sudo ipset list "$IPSET_NAME" | grep "Number of entries" | awk '{print $4}' || echo 0)
+    if [ "$ENTRIES" -eq 0 ] || [ "${1:-}" == "force" ]; then
+        if ! update_ips; then
+            exit 1
+        fi
+    fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi
