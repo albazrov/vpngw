@@ -179,14 +179,15 @@ PYNET
 
 update_ips() {
     local download
-    download=$(mktemp -- "${IPSET_CACHE}.XXXXXX") || return 1
-    if timeout 60s curl -q -4 -fsSL --proxy '' --interface "if!$NET_IF" "$SOURCE_URL" -o "$download" &&
-        replace_ranges "$download"; then
-        mv -f -- "$download" "$IPSET_CACHE" || { rm -f -- "$download"; return 1; }
-        debug_log "IP ranges and cache updated." "BYPASS"
-        return 0
+    if download=$(mktemp -- "${IPSET_CACHE}.XXXXXX"); then
+        if timeout 60s curl -q -4 -fsSL --proxy '' --interface "if!$NET_IF" "$SOURCE_URL" -o "$download" &&
+            replace_ranges "$download"; then
+            mv -f -- "$download" "$IPSET_CACHE" || { rm -f -- "$download"; return 1; }
+            debug_log "IP ranges and cache updated." "BYPASS"
+            return 0
+        fi
+        rm -f -- "$download"
     fi
-    rm -f -- "$download"
 
     # 2. Если скачать не удалось — проверяем память
     debug_log "ERROR: Download failed. Checking alternatives..." "BYPASS"

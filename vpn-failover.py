@@ -57,7 +57,14 @@ def probe(pool, targets, *options):
         pool.submit(run, *CURL, *options, "--output", "/dev/null", f"https://{target}", check=False)
         for target in targets
     ]
-    return any([future.result().returncode == 0 for future in futures])
+    healthy = False
+    for future in futures:
+        try:
+            if future.result().returncode == 0:
+                healthy = True
+        except subprocess.TimeoutExpired:
+            continue
+    return healthy
 
 
 def mihomo_config(socket, **patch):
@@ -125,8 +132,12 @@ class Routing:
         if run("nft", "list", "table", "ip", TABLE, check=False).returncode == 0:
             raise RuntimeError(f"nftables table {TABLE} already exists")
 
-        with OWNED.open("x") as owner:
-            json.dump({"transport": transport, "dns_uid": self.dns_uid}, owner)
+        snapshot = OWNED.with_suffix(".tmp")
+        try:
+            snapshot.write_text(json.dumps({"transport": transport, "dns_uid": self.dns_uid}))
+            snapshot.replace(OWNED)
+        finally:
+            snapshot.unlink(missing_ok=True)
         run("ip", "-4", "route", "add", "local", "default", "dev", "lo",
             "table", str(LOCAL_TABLE))
         for priority, *selector in rules:
@@ -233,11 +244,12 @@ def cleanup(socket):
         OWNED.unlink()
     (RUNTIME / "status").unlink(missing_ok=True)
     (RUNTIME / "checks").unlink(missing_ok=True)
+    (RUNTIME / "scope").unlink(missing_ok=True)
     if LISTENER_OWNED.exists():
         try:
             if json.loads(mihomo_config(socket)).get("tproxy-port") == TPROXY_PORT:
                 mihomo_config(socket, **{"tproxy-port": 0})
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             logging.warning("Could not close the local TPROXY listener: %s", exc)
         else:
             LISTENER_OWNED.unlink()
@@ -371,6 +383,8 @@ def main():
             routing.setup((pwd.getpwnam(service_user).pw_uid, args.transport_port))
             forced = mode_file.exists()
             routing.apply(forced, False, forced)
+            scope = RUNTIME / "scope"
+            scope.write_text(json.dumps({"lan": args.lan, "clients": list(map(str, args.clients))}))
         with ThreadPoolExecutor(max_workers=2) as pool:
             while not stop.is_set():
                 started = time.monotonic()
@@ -388,7 +402,7 @@ def main():
                     try:
                         if ready and args.apply:
                             ready = transparent_ready(args.socket)
-                    except (RuntimeError, ValueError, KeyError) as exc:
+                    except (RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
                         logging.warning("Mihomo unavailable: %s", exc)
                         ready = False
                     auto_backup = health.select_backup(healthy, ready)

@@ -422,6 +422,44 @@ def test_connect_contract_times_out_stalled_switch(monkeypatch):
 
 
 
+def test_connect_timeout_stays_bounded_if_helper_keeps_pipes_open(monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
+    process = Mock(pid=123)
+    process.communicate.side_effect = subprocess.TimeoutExpired("connect", 2)
+    process.wait.side_effect = subprocess.TimeoutExpired("connect", 2)
+    monkeypatch.setattr("vpngw_bot.adapter.subprocess.Popen", lambda *a, **kw: process)
+    monkeypatch.setattr("vpngw_bot.adapter.os.killpg", lambda *_: None)
+
+    with pytest.raises(AdapterError, match="timed out after"):
+        SafeAdapter().execute("connect", {"loc": "DE"})
+
+    assert [call.kwargs["timeout"] for call in process.communicate.call_args_list] == [240, 10, 2]
+    process.stdout.close.assert_called_once()
+    process.stderr.close.assert_called_once()
+    process.wait.assert_called_once_with(timeout=2)
+
+
+def test_legacy_speed_button_uses_the_previous_profile_lookup():
+    from unittest.mock import Mock
+
+    service = object.__new__(VpnBotService)
+    service.policy = BotPolicy({123})
+    service.state = Mock()
+    service.state.get_speed_profile.return_value = None
+    service._run_with_progress = AsyncMock()
+    query = SimpleNamespace(
+        data="speed_cloudflare", answer=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=123), callback_query=query)
+
+    asyncio.run(service._callback(update, None))
+
+    service.state.get_speed_profile.assert_called_once_with("cloudflare")
+    assert service._run_with_progress.await_args.args[2:] == ("speed", {"profile": "cloudflare"})
+
+
 def test_bot_policy_allows_only_expected_chat_id():
     policy = BotPolicy(allowed_chat_ids={123456789})
     assert policy.is_allowed_chat(123456789) is True

@@ -294,10 +294,18 @@ fi
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    process.communicate()
+                    try:
+                        process.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.stdout.close()
+                        process.stderr.close()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
                 raise AdapterError(
                     f"connect command timed out after {CONNECT_TIMEOUT_SECONDS}s; "
-                    "process group stopped; tunnel state is unknown"
+                    "tunnel state is unknown"
                 ) from exc
             result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
             if result.returncode != 0:

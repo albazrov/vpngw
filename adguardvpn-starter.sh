@@ -193,11 +193,13 @@ try_connect_queue() {
         ((attempt_info++))
         echo "$attempt_info" > /dev/shm/vpn_stats/current_try_count
         
+        local recovery_id="$$:$attempt_info:$LOC" conn_status=0
         debug_log "Mode: RECOVERY. Connecting to $LOC (Attempt: $attempt_info)..."
+        debug_log "RECOVERY id=$recovery_id phase=connecting"
                 
         # 2. Выполняем подключение и сохраняем ответ для анализа
         local conn_res
-        conn_res=$($TIMEOUT_CMD /opt/adguardvpn_cli/adguardvpn-cli connect -l "$LOC" 2>&1 8>&-)
+        conn_res=$($TIMEOUT_CMD /opt/adguardvpn_cli/adguardvpn-cli connect -l "$LOC" 2>&1 8>&-) || conn_status=$?
         
         # 3. Проверка необходимости авторизации (вызов внешнего хелпера)
         if echo "$conn_res" | grep -qiE "log in|authorize|account|limit"; then
@@ -210,7 +212,8 @@ try_connect_queue() {
             if [ $auth_status -eq 0 ]; then
                 debug_log "Auth just restored! Retrying connect to $LOC..."
                 # Повторяем коннект, так как теперь мы авторизованы
-                $TIMEOUT_CMD /opt/adguardvpn_cli/adguardvpn-cli connect -l "$LOC" > /dev/null 2>&1 8>&-
+                conn_status=0
+                $TIMEOUT_CMD /opt/adguardvpn_cli/adguardvpn-cli connect -l "$LOC" > /dev/null 2>&1 8>&- || conn_status=$?
                 sleep 20
                 check_internet
                 HEALTH_STATUS=$?
@@ -220,6 +223,9 @@ try_connect_queue() {
                     if [[ "$ACTUAL_ISO" != "$LOC" ]]; then
                         debug_log "Connected traffic is in $ACTUAL_ISO, expected $LOC. Retrying."
                         continue
+                    fi
+                    if (( conn_status == 0 )); then
+                        debug_log "RECOVERY id=$recovery_id phase=recovered"
                     fi
                     inc_stat "cnt_success"
                     debug_log "System is ${CLR_GRN}healthy${CLR_RST}. ISO: [$ACTUAL_ISO]"
@@ -249,6 +255,9 @@ try_connect_queue() {
             fi
             local end_time
             end_time=$(date '+%H:%M:%S')
+            if (( conn_status == 0 )); then
+                debug_log "RECOVERY id=$recovery_id phase=recovered"
+            fi
             debug_log "SUCCESS: Connected to $LOC."
             inc_stat "cnt_recon"
             

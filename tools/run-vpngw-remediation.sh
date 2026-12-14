@@ -46,6 +46,7 @@ for script in "${ROOT_SCRIPTS[@]}"; do
 done
 
 if ! crontab -l | awk '
+    /^[[:space:]]*#/ { next }
     /\/usr\/local\/bin\/vpngw\// && !/2>&1 \| systemd-cat/ {
         bad=1
     }

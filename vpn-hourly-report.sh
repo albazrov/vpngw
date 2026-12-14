@@ -133,9 +133,9 @@ $(get_vpn_watchdog_report)
         if send_tg "⬆️ *[$SYSTEM_NAME]* AdGuard VPN CLI сообщает о доступном обновлении:
 
 $ADG_UPDATE_NOTICE"; then
-            log_message "AdGuard VPN CLI update notification queued." "REPORT"
+            log_message "AdGuard VPN CLI update notification submitted." "REPORT"
         else
-            log_message "ERROR: AdGuard VPN CLI update notification queue failed." "REPORT"
+            log_message "ERROR: AdGuard VPN CLI update notification could not be sent; it may still be queued." "REPORT"
         fi
     fi
 fi

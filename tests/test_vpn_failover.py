@@ -1,4 +1,6 @@
+from concurrent.futures import Future
 import importlib.util
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -39,7 +41,10 @@ class RoutingModeTests(unittest.TestCase):
             routes = []
 
             def finish_cycle(*_):
-                routes.append((path / "status").read_text().split(" | ")[0])
+                state = (path / "status").read_text().split(" | ")[0]
+                apply = routing.return_value.apply
+                routes.append((state, apply.call_args.args))
+                apply.reset_mock()
                 if len(routes) == 2:
                     mode.unlink()
 
@@ -63,10 +68,20 @@ class RoutingModeTests(unittest.TestCase):
                 stop.wait.side_effect = finish_cycle
                 failover.main()
 
-            self.assertEqual(routes, ["Mihomo", "blocked", "AdGuard"])
-            routing.return_value.apply.assert_any_call(True, True, True)
-            routing.return_value.apply.assert_any_call(True, False, True)
-            self.assertEqual(routing.return_value.apply.call_args.args, (False, False, False))
+            self.assertEqual(routes, [
+                ("Mihomo", (True, True, True)),
+                ("blocked", (True, False, True)),
+                ("AdGuard", (False, False, False)),
+            ])
+
+    def test_https_probe_keeps_a_success_when_another_target_times_out(self):
+        timed_out = Future()
+        timed_out.set_exception(subprocess.TimeoutExpired("curl", 5))
+        succeeded = Future()
+        succeeded.set_result(SimpleNamespace(returncode=0))
+        pool = SimpleNamespace(submit=None)
+        with patch.object(pool, "submit", side_effect=[timed_out, succeeded]):
+            self.assertTrue(failover.probe(pool, ("1.1.1.1", "8.8.8.8")))
 
 
 if __name__ == "__main__":

@@ -287,16 +287,22 @@ class VpnBotService:
             await self._send_speed_menu(update.callback_query.message.reply_text)
             return
 
-        if data.startswith("speed_static_") or data.startswith("speed_custom_"):
-            source, profile = data.removeprefix("speed_").split("_", 1)
+        if data.startswith("speed_"):
+            profile = data.removeprefix("speed_")
+            source, _, qualified_profile = profile.partition("_")
+            if source in {"static", "custom"} and qualified_profile:
+                profile = qualified_profile
+            else:
+                source = "legacy"
             await update.callback_query.answer("Замер запущен")
             payload = {"profile": profile}
-            if source == "custom":
+            if source in {"custom", "legacy"}:
                 custom_profile = await asyncio.to_thread(self.state.get_speed_profile, profile)
-                if custom_profile is None:
+                if custom_profile:
+                    payload.update(custom_profile)
+                elif source == "custom":
                     await update.callback_query.message.reply_text("Профиль скорости больше не существует.")
                     return
-                payload.update(custom_profile)
             await self._run_with_progress(
                 update.callback_query.message.reply_text,
                 f"⏳ Замер скорости запущен через профиль «{profile}». Проверяю сервер и измеряю скорость загрузки через выбранный канал...",

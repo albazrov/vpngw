@@ -4,12 +4,19 @@ set -Eeuo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 case "${1:-}" in
-    --help|-h) echo "Usage: sudo $0 [--promote]"; exit 0 ;;
-    --promote|'') ;;
-    *) echo "Usage: sudo $0 [--promote]" >&2; exit 2 ;;
+    --help|-h) echo "Usage: sudo $0 [--promote USER@PILOT_IPV4]"; exit 0 ;;
+    --promote) (( $# == 2 )) || { echo "Provide USER@PILOT_IPV4 for --promote" >&2; exit 2; } ;;
+    '') (( $# == 0 )) || exit 2 ;;
+    *) echo "Usage: sudo $0 [--promote USER@PILOT_IPV4]" >&2; exit 2 ;;
 esac
-(( $# <= 1 && EUID == 0 )) || { echo "Run as root, optionally with --promote" >&2; exit 2; }
+(( EUID == 0 )) || { echo "Run as root" >&2; exit 2; }
 promote=${1:-}
+pilot_ssh=${2:-}
+if [[ $promote ]]; then
+    [[ $pilot_ssh =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[0-9.]+$ ]] || exit 2
+    pilot_ip=${pilot_ssh##*@}
+    python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$pilot_ip"
+fi
 unit=vpngw-failover.service
 runtime=/run/vpngw-failover
 starter=/usr/local/bin/vpngw/adguardvpn-starter.sh
@@ -41,7 +48,6 @@ if [[ $promote ]]; then
         esac
         [[ ! -e $target ]] || cmp -s "$target" "$source_file" || die "existing $target differs"
     done
-    systemd-analyze verify "$repo/deploy/$unit"
 fi
 ip -j -4 route show table all | python3 -c '
 import ipaddress, json, sys
@@ -60,7 +66,7 @@ wan=$(ip -j -4 route show default table 100 | python3 -c 'import json,sys; print
 port=${FAILOVER_TRANSPORT_PORT:-27015}
 command -v tcpdump >/dev/null || die "tcpdump required"
 capture=''
-watchdog='' follower='' own_ns=0 own_link=0 own_rule=0 own_set=0
+watchdog='' follower='' starter_unit='' own_ns=0 own_link=0 own_rule=0 own_set=0
 allow=0 allow_reply=0 fault_out=0 fault_fwd=0 promotion_pending=0
 ipt() { iptables -w 5 "$@"; }
 out=(-o "$tun" -m set --match-set "$setname" dst -j REJECT)
@@ -75,6 +81,14 @@ unblock() {
 teardown() {
     local failed=0
     unblock || failed=1
+    if [[ $starter_unit ]]; then
+        if systemctl is-active --quiet "$starter_unit"; then
+            systemctl stop "$starter_unit" || {
+                if systemctl is-active --quiet "$starter_unit"; then failed=1; fi
+            }
+        fi
+        starter_unit=''
+    fi
     if [[ $capture ]]; then kill "$capture" 2>/dev/null || :; wait "$capture" 2>/dev/null || :; capture=''; fi
     if [[ $watchdog ]]; then
         kill -TERM "$watchdog" 2>/dev/null || :
@@ -118,6 +132,10 @@ else:
 primary_ip() { trace_ip curl "${curl_args[@]}" --interface "if!$tun" "$endpoint"; }
 proxy_ip() { trace_ip curl "${curl_args[@]}" --noproxy '' --proxy socks5://127.0.0.1:7897 "$endpoint"; }
 client_ip() { trace_ip ip netns exec "$ns" curl "${curl_args[@]}" --proxy '' "$endpoint"; }
+pilot_exit_ip() {
+    trace_ip timeout 20s ssh -4 -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -- "$pilot_ssh" \
+        "curl -q -4fsS --noproxy '*' --interface 'host!$pilot_ip' --max-time 8 '$endpoint'"
+}
 state_is() { [[ -f $runtime/status && $(cut -d'|' -f1 "$runtime/status") == "$1 " ]]; }
 wait_for() {
     local until=$((SECONDS + $1))
@@ -151,6 +169,9 @@ watchdog=$!
 wait_for 25 state_is AdGuard
 same_exit primary_ip baseline || die "test client did not exit via AdGuard"
 primary=$(primary_ip)
+if [[ $promote && $(pilot_exit_ip) != "$primary" ]]; then
+    die "pilot client did not exit via AdGuard before the test"
+fi
 backup=$(proxy_ip)
 [[ $primary != "$backup" ]] || die "identical exit IPs cannot distinguish the paths"
 
@@ -165,8 +186,12 @@ ipt -I OUTPUT 1 "${out[@]}"; fault_out=1
 if primary_ip >/dev/null 2>&1; then die "fault did not block AdGuard"; fi
 tcpdump -nn -l -Q out -i "$wan" -c 1 "ip and udp and dst port $port" >"$work/wan-transport.log" 2>"$work/capture.log" 9>&- &
 capture=$!
-# If cron already holds the starter lock its recovery is observed in the same log.
-"$starter" >"$work/starter-command.log" 2>&1 9>&- &
+# Only the transient unit belongs to the test. A cron starter keeps its own lock and lifecycle.
+starter_unit="$ns-starter.service"
+systemd-run --quiet --collect --unit "$starter_unit" --service-type=exec \
+    --property=KillMode=control-group --property=TimeoutStopSec=5s --property=RuntimeMaxSec=240s \
+    --property="StandardOutput=append:$work/starter-command.log" \
+    --property=StandardError=inherit -- "$starter" 9>&-
 wait_for 45 state_is Mihomo
 same_exit proxy_ip fallback || die "proxied client exit mismatch"
 # A random subdomain avoids an answer from the gateway resolver's cache.
@@ -179,13 +204,18 @@ capture=''
 echo "UDP transport observed on $wan while $tun blocked:"
 cat "$work/wan-transport.log"
 nft list chain ip vpngw_failover output
-wait_for 90 grep -q 'Mode: RECOVERY. Connecting to' "$work/starter.log"
+wait_for 90 grep -Eq 'RECOVERY id=[0-9]+:[0-9]+:[A-Z]{2} phase=connecting' "$work/starter.log"
 ipset test "$setname" 1.1.1.1 >/dev/null 2>&1 || die "fault expired before recovery was observed"
 unblock || die "could not remove fault"
 starter_recovered() {
-    awk '/Mode: RECOVERY[.] Connecting to/ { recovering=1 }
-         recovering && /SUCCESS: Connected to|System is .*healthy.*ISO:/ { success=1 }
-         END { exit !success }' "$work/starter.log"
+    awk '
+        match($0, /RECOVERY id=[0-9]+:[0-9]+:[A-Z][A-Z] phase=(connecting|recovered)/) {
+            split(substr($0, RSTART, RLENGTH), fields, " ")
+            if (fields[3] == "phase=connecting") attempts[fields[2]] = 1
+            if (fields[3] == "phase=recovered" && fields[2] in attempts) success = 1
+        }
+        END { exit !success }
+    ' "$work/starter.log"
 }
 wait_for 180 starter_recovered
 wait_for 90 state_is AdGuard
@@ -197,11 +227,26 @@ echo "Local live test passed"
 if [[ $promote ]]; then
     install -o root -g root -m 0755 "$repo/vpn-failover.py" "$program"
     install -o root -g root -m 0644 "$repo/deploy/$unit" "$unitfile"
+    systemd-analyze verify "$unitfile"
     systemctl daemon-reload
     promotion_pending=1
     systemctl start "$unit"
     wait_for 30 state_is AdGuard
     systemctl is-active --quiet "$unit"
+    pilot_lan=$(ip -j -4 route get "$pilot_ip" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["dev"])')
+    python3 - "$runtime/scope" "$pilot_ip" "$pilot_lan" <<'PYTHON'
+import ipaddress
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    scope = json.load(file)
+pilot = ipaddress.IPv4Address(sys.argv[2])
+if scope["lan"] != sys.argv[3] or not any(pilot in ipaddress.IPv4Network(net) for net in scope["clients"]):
+    sys.exit("installed watchdog scope excludes the pilot client")
+PYTHON
+    pilot_exit=$(pilot_exit_ip)
+    [[ $pilot_exit == "$(primary_ip)" ]] || die "installed watchdog pilot did not exit via AdGuard"
     systemctl enable "$unit"
     systemctl is-enabled --quiet "$unit"
     promotion_pending=0

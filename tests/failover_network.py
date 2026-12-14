@@ -42,7 +42,17 @@ with tempfile.TemporaryDirectory() as work:
         m.run('nsenter','-t',str(client.pid),'-n','sh','-ec',
               'ip addr add 192.168.3.10/24 dev client0; ip link set client0 up; ip route add default via 192.168.3.2')
         ip('-4','route','add','default','dev','lo','table','100')
-        r.setup()
+        r.setup((0, 27015))
+        transport_destination = "203.0.113.1"
+        ip("-4", "route", "add", f"{transport_destination}/32", "dev", "lo")
+        lookup = ("ip", "-N", "-4", "route", "get", transport_destination,
+                  "uid", "0", "ipproto", "udp", "dport")
+        assert "table 100" in m.run(*lookup, "27015").stdout
+        ip("-4", "route", "del", "default", "dev", "lo", "table", "100")
+        unavailable = m.run(*lookup, "27015", check=False)
+        assert unavailable.returncode and "unreachable" in unavailable.stderr
+        assert "table 100" not in m.run(*lookup, "27016").stdout
+        ip("-4", "route", "add", "default", "dev", "lo", "table", "100")
         # Observe the actual outgoing frame on the peer, including during detection.
         m.run("sysctl", "-qw", "net.ipv4.ip_forward=1")
         def egress_pair(device, peer, metric):
