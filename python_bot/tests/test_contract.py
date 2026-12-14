@@ -115,6 +115,25 @@ def test_status_contract_accepts_allowed_values(tmp_path, monkeypatch):
     assert "Туннель AdGuard" in result["result"] and "Прокси Mihomo" in result["result"]
 
 
+def test_status_keeps_both_channel_results_when_watchdog_times_out(tmp_path, monkeypatch):
+    import subprocess
+
+    _make_fake_functions(tmp_path)
+    run = subprocess.run
+
+    def timed_watchdog(argv, **kwargs):
+        if argv[1:2] == ["-c"] and argv[3] == "watchdog":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr("vpngw_bot.adapter.subprocess.run", timed_watchdog)
+    result = SafeAdapter().execute("status")
+
+    assert result["ok"] is True
+    assert "Состояние сторожа неизвестно" in result["result"]
+    assert result["result"].count("12.34 Мбит/с") == 2
+
+
 def test_status_contract_does_not_duplicate_speed_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr("vpngw_bot.adapter.FAILOVER_STATUS", tmp_path / "no-status")
     _make_fake_functions(tmp_path)

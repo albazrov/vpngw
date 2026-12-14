@@ -157,8 +157,11 @@ class SafeAdapter:
 
         if action == "watchdog":
             script = 'source "$1" && get_vpn_watchdog_report'
-            result = subprocess.run(["/bin/bash", "-c", script, "watchdog", functions_path],
-                                    text=True, capture_output=True, timeout=8)
+            try:
+                result = subprocess.run(["/bin/bash", "-c", script, "watchdog", functions_path],
+                                        text=True, capture_output=True, timeout=8)
+            except (OSError, subprocess.TimeoutExpired):
+                return "Состояние сторожа неизвестно"
             return result.stdout.strip() or "Состояние сторожа неизвестно"
 
         if action == "status":

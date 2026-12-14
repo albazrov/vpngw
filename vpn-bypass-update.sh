@@ -150,7 +150,7 @@ setup_infrastructure() {
 # Validate before touching the live set. ipset swap keeps readers on a complete set.
 replace_ranges() (
     set -o pipefail
-    local source=$1 staging="vpngw_tmp_${BASHPID}"
+    local source=$1 cache=${2:-} staging="vpngw_tmp_${BASHPID}"
     sudo ipset create "$staging" hash:net maxelem 300000 timeout "$IPSET_TIMEOUT" || exit 1
     trap 'sudo ipset destroy "$staging"' EXIT
     python3 - "$source" "$staging" <<'PYNET' | sudo ipset restore || exit 1
@@ -174,17 +174,29 @@ with open(sys.argv[1], encoding="ascii") as ranges:
 if not seen:
     raise ValueError("empty IPv4 range list")
 PYNET
-    sudo ipset swap "$staging" "$IPSET_NAME"
+    sudo ipset swap "$staging" "$IPSET_NAME" || exit 1
+    if [[ -n $cache ]] && ! mv -fT -- "$source" "$cache"; then
+        if ! sudo ipset swap "$staging" "$IPSET_NAME"; then
+            # Keep the previous set available if the kernel also rejects rollback.
+            trap - EXIT
+            debug_log "CRITICAL: Could not roll back $IPSET_NAME. Previous ranges are in $staging."
+        fi
+        exit 2
+    fi
 )
 
 update_ips() {
     local download
     if download=$(mktemp -- "${IPSET_CACHE}.XXXXXX"); then
-        if timeout 60s curl -q -4 -fsSL --proxy '' --interface "if!$NET_IF" "$SOURCE_URL" -o "$download" &&
-            replace_ranges "$download"; then
-            mv -f -- "$download" "$IPSET_CACHE" || { rm -f -- "$download"; return 1; }
-            debug_log "IP ranges and cache updated." "BYPASS"
-            return 0
+        if timeout 60s curl -q -4 -fsSL --proxy '' --interface "if!$NET_IF" "$SOURCE_URL" -o "$download"; then
+            if replace_ranges "$download" "$IPSET_CACHE"; then
+                debug_log "IP ranges and cache updated." "BYPASS"
+                return 0
+            elif [[ $? -eq 2 ]]; then
+                rm -f -- "$download"
+                debug_log "ERROR: Could not commit IP range cache." "BYPASS"
+                return 1
+            fi
         fi
         rm -f -- "$download"
     fi
