@@ -66,7 +66,7 @@ ipt() { iptables -w 5 "$@"; }
 out=(-o "$tun" -m set --match-set "$setname" dst -j REJECT)
 fwd=(-i "$lan" -s "$client" "${out[@]}")
 permit=(-i "$lan" -s "$client" -o "$tun" -m comment --comment "$ns" -j ACCEPT)
-reply=(-i "$tun" -o "$lan" -d "$client" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ns" -j ACCEPT)
+reply=(-i "$tun" -o "$lan" -d "$client" -m conntrack --ctstate "ESTABLISHED,RELATED" -m comment --comment "$ns" -j ACCEPT)
 unblock() {
     if (( fault_out )); then ipt -D OUTPUT "${out[@]}" && fault_out=0; fi
     if (( fault_fwd )); then ipt -D FORWARD "${fwd[@]}" && fault_fwd=0; fi

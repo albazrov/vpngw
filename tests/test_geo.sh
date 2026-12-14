@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eu
+# shellcheck source=vpn-functions.sh
 source "$(dirname "$0")/../vpn-functions.sh"
 
 curl() {

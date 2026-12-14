@@ -58,6 +58,8 @@ export FAKE_INTERFACE_AVAILABLE_AFTER=2
 export FAKE_CURL_COUNT_FILE="$TEST_DIR/curl-count"
 export FAKE_CURL_SUCCESS_AFTER=1
 check_vpn_connectivity tun0
+[[ "$(<"$FAKE_INTERFACE_COUNT_FILE")" -ge 2 ]]
+[[ "$(<"$FAKE_CURL_COUNT_FILE")" -eq 1 ]]
 
 echo 0 > "$TEST_DIR/curl-count"
 export FAKE_CURL_SUCCESS_AFTER=99
