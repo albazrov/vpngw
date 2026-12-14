@@ -49,15 +49,31 @@ install -d -m 0700 "$profile_dir"
 Продолжайте после успешной загрузки. Выберите ветку по формату ответа.
 
 - **Готовый Clash/Mihomo YAML.** Сохраните ответ командой `install -m 0600 "$profile_dir/subscription.raw" "$profile_dir/airport.yaml"`. Профиль должен содержать непустой список `proxies`. Если провайдер отдаёт только ссылки на `proxy-providers`, запросите экспорт с самими узлами.
-- **Base64 со списком ссылок.** Сначала декодируйте ответ, затем локально преобразуйте ссылки в Mihomo YAML. Пример использует `subconverter-ng` с поддержкой VLESS/Reality. Скачайте утверждённый администратором бинарник `linux_arm64` из релиза проекта, проверьте контрольную сумму по релизу и положите исполняемый файл под именем `subconverter-ng` в `~/.local/bin`. [Релизы subconverter-ng](https://github.com/Jungley8/subconverter-ng/releases), [режим локальной конвертации](https://github.com/Jungley8/subconverter-ng/blob/main/README.en.md)
+- **Base64 со списком ссылок.** Сначала декодируйте ответ, затем локально преобразуйте ссылки в Mihomo YAML. Для VLESS/Reality используйте `subconverter-ng`. [Режим локальной конвертации](https://github.com/Jungley8/subconverter-ng/blob/main/README.en.md)
 
-Для проверенного релиза `v0.17.0` скачайте `subconverter-ng_0.17.0_linux_arm64.tar.gz` и `checksums.txt`. Выполните в каталоге загрузки.
+### Скачать и установить subconverter-ng на Orange Pi
+
+Если `dpkg --print-architecture` выводит `arm64`, выполните этот блок. Он скачает архив и `checksums.txt` из одного релиза, проверит SHA-256 и установит бинарник в `~/.local/bin`. Для установки достаточно обычного пользователя и уже установленного `curl`. [Релиз v0.17.0](https://github.com/Jungley8/subconverter-ng/releases/tag/v0.17.0)
 
 ```bash
-archive=subconverter-ng_0.17.0_linux_arm64.tar.gz
-grep -F " $archive" checksums.txt | sha256sum --check - &&
-    tar -xzf "$archive" subconverter-ng &&
-    install -m 0755 subconverter-ng "$HOME/.local/bin/subconverter-ng"
+(
+    set -euo pipefail
+    test "$(dpkg --print-architecture)" = arm64
+
+    download_dir=$(mktemp -d)
+    trap 'rm -rf -- "$download_dir"' EXIT
+    cd "$download_dir"
+
+    release_url=https://github.com/Jungley8/subconverter-ng/releases/download/v0.17.0
+    archive=subconverter-ng_0.17.0_linux_arm64.tar.gz
+    curl -fsSL --retry 3 "$release_url/$archive" -o "$archive"
+    curl -fsSL --retry 3 "$release_url/checksums.txt" -o checksums.txt
+    awk -v archive="$archive" '$2 == archive' checksums.txt | sha256sum --check -
+    tar -xzf "$archive" subconverter-ng
+    install -D -m 0755 subconverter-ng "$HOME/.local/bin/subconverter-ng"
+    "$HOME/.local/bin/subconverter-ng" convert --help
+)
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Декодируйте подписку и передайте полученный список конвертеру.
