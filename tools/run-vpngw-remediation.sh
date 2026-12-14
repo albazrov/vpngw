@@ -11,6 +11,11 @@ DEPLOY_SCRIPT="$ROOT_DIR/tools/pi-bot-deploy-commands.sh"
 
 "$DEPLOY_SCRIPT"
 
+if systemctl cat vpn-tg-bot.service >/dev/null 2>&1 || \
+   [[ -e /usr/local/bin/vpngw/vpn-tg-bot.sh ]]; then
+    echo "Legacy bot launcher or script still exists after deployment" >&2
+    exit 1
+fi
 if ! systemctl is-active --quiet vpngw-bot.service; then
     echo "vpngw-bot.service is not active" >&2
     exit 1
@@ -30,6 +35,8 @@ ROOT_SCRIPTS=(
     vpn-hourly-report.sh
     vpn-hw-check.sh
     vpn-loc-update.sh
+    vpn-report.py
+    vpn-v2fly-ru.py
     vpn-log-sync.sh
     vpn-tg-send.sh
 )
@@ -41,7 +48,8 @@ for script in "${ROOT_SCRIPTS[@]}"; do
 done
 
 if ! crontab -l | awk '
-    /\/usr\/local\/bin\/vpngw\// && /\| systemd-cat/ && !/2>&1 \| systemd-cat/ {
+    /^[[:space:]]*#/ { next }
+    /\/usr\/local\/bin\/vpngw\// && !/2>&1 \| systemd-cat/ {
         bad=1
     }
     END { exit bad }
@@ -57,6 +65,10 @@ source /etc/vpn-gw.conf
 source "$MAIN_SH_DIR/vpn-functions.sh"
 log_message "Remediation deployment completed; log write verified" "DEPLOY"
 flush_vpn_log
+if ! timeout 15s "$ADG_BIN" status >/dev/null 2>&1; then
+    echo "AdGuard CLI status check failed or timed out" >&2
+    exit 1
+fi
 
 echo "VPN gateway remediation deployed and verified."
 echo "The VPN location was not changed by this script."

@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep direct WAN endpoint addresses populated
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

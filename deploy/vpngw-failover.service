@@ -1,0 +1,18 @@
+[Unit]
+Description=VPN Gateway fallback from AdGuard to Mihomo
+Wants=network-online.target mihomo-cli.service
+After=network-online.target mihomo-cli.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/vpngw-failover.conf
+RuntimeDirectory=vpngw-failover
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+ExecStart=/usr/bin/python3 /usr/local/bin/vpngw/vpn-failover.py --apply
+ExecStopPost=/usr/bin/python3 /usr/local/bin/vpngw/vpn-failover.py --cleanup
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

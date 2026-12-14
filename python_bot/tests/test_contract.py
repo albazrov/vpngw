@@ -2,6 +2,7 @@ import asyncio
 import os
 import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -37,8 +38,15 @@ def _make_fake_functions(tmp_path):
     lib = tmp_path / "vpn-functions.sh"
     lib.write_text(
         """
+get_vpn_watchdog_report() { echo "Сторож: работает"; }
 check_geo() {
-    if [ "${2:-}" = "detail" ]; then
+    if [ "$VPNGW_MEASURE_ROUTE" = Mihomo ]; then
+        echo "Berlin (DE)"
+        return
+    fi
+    if [ "${2:-}" = "report" ]; then
+        echo "Frankfurt am Main (DE)"
+    elif [ "${2:-}" = "detail" ]; then
         echo "DE|Frankfurt am Main"
     else
         echo "DE"
@@ -82,7 +90,20 @@ run_adguard_connect() {
     os.environ["VPNGW_SPEED_CONFIG"] = str(speed_config)
 
 
+def test_status_includes_client_route(tmp_path, monkeypatch):
+    _make_fake_functions(tmp_path)
+    status = tmp_path / "status"
+    status.write_text("Mihomo | 2026-12-13 12:34:56 +0300\n")
+    monkeypatch.setattr("vpngw_bot.adapter.FAILOVER_STATUS", status)
+    result = SafeAdapter().execute("status", {})
+    assert result["client_route"].startswith("Mihomo | ")
+    assert result["location"] == "Berlin (DE)"
+    assert result["channels"]["AdGuard"]["location"] == "Frankfurt am Main (DE)"
+    assert "Сторож: работает" in result["result"]
+
+
 def test_status_contract_accepts_allowed_values(tmp_path, monkeypatch):
+    monkeypatch.setattr("vpngw_bot.adapter.FAILOVER_STATUS", tmp_path / "no-status")
     _make_fake_functions(tmp_path)
     adapter = SafeAdapter()
     result = adapter.execute("status", {})
@@ -90,16 +111,37 @@ def test_status_contract_accepts_allowed_values(tmp_path, monkeypatch):
     assert result["action"] == "status"
     assert result["speed_mbps"] == "12.34"
     assert result["location"] == "Frankfurt am Main (DE)"
-    assert result["result"] == "location=Frankfurt am Main (DE); speed=12.34 Mbps"
+    assert result["result"].count("12.34 Мбит/с") == 2
+    assert "Туннель AdGuard" in result["result"] and "Прокси Mihomo" in result["result"]
+
+
+def test_status_keeps_both_channel_results_when_watchdog_times_out(tmp_path, monkeypatch):
+    import subprocess
+
+    _make_fake_functions(tmp_path)
+    run = subprocess.run
+
+    def timed_watchdog(argv, **kwargs):
+        if argv[1:2] == ["-c"] and argv[3] == "watchdog":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr("vpngw_bot.adapter.subprocess.run", timed_watchdog)
+    result = SafeAdapter().execute("status")
+
+    assert result["ok"] is True
+    assert "Состояние сторожа неизвестно" in result["result"]
+    assert result["result"].count("12.34 Мбит/с") == 2
 
 
 def test_status_contract_does_not_duplicate_speed_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr("vpngw_bot.adapter.FAILOVER_STATUS", tmp_path / "no-status")
     _make_fake_functions(tmp_path)
     monkeypatch.setenv("VPN_SPEED_FAIL", "1")
     result = SafeAdapter().execute("status", {})
     assert result["speed_mbps"] == "unavailable"
     assert result["location"] == "Frankfurt am Main (DE)"
-    assert result["result"] == "location=Frankfurt am Main (DE); speed=unavailable"
+    assert result["result"].count("Загрузка: нет данных") == 2
 
 
 def test_speed_profiles_are_configurable_and_selectable(tmp_path, monkeypatch):
@@ -333,6 +375,28 @@ def test_service_reports_progress_then_edits_result():
   assert message.edited_text == "speed:cloudflare"
 
 
+@pytest.mark.parametrize(("handler", "mode"), [("_force_proxy", "proxy"), ("_auto_route", "auto")])
+def test_route_command_requires_admin_and_dispatches_mode(handler, mode):
+    service = object.__new__(VpnBotService)
+    service.policy = BotPolicy({123, 456})
+    service.admin_chat_ids = {123}
+    service._run_with_progress = AsyncMock()
+    reply = AsyncMock()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=456),
+        effective_message=SimpleNamespace(reply_text=reply),
+    )
+
+    asyncio.run(getattr(service, handler)(update, None))
+    reply.assert_awaited_once()
+    service._run_with_progress.assert_not_awaited()
+
+    update.effective_chat.id = 123
+    asyncio.run(getattr(service, handler)(update, None))
+    service._run_with_progress.assert_awaited_once()
+    assert service._run_with_progress.await_args.args[2:] == ("route", {"mode": mode})
+
+
 def test_connect_contract_rejects_unknown_location():
     adapter = SafeAdapter()
     with pytest.raises(AdapterError):
@@ -358,15 +422,61 @@ def test_connect_contract_requires_privileged_switch_helper(tmp_path, monkeypatc
 
 def test_connect_contract_times_out_stalled_switch(monkeypatch):
     adapter = SafeAdapter()
-    monkeypatch.setattr(
-        "vpngw_bot.adapter.subprocess.run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            __import__("subprocess").TimeoutExpired(args[0], kwargs["timeout"])
-        ),
-    )
+    import signal
+    import subprocess
+    from unittest.mock import Mock
 
+    process = Mock(pid=123)
+    process.communicate.side_effect = [
+        subprocess.TimeoutExpired("connect", 240),
+        subprocess.TimeoutExpired("connect", 10),
+        ("", ""),
+    ]
+    signals = []
+    monkeypatch.setattr("vpngw_bot.adapter.subprocess.Popen", lambda *a, **kw: process)
+    monkeypatch.setattr("vpngw_bot.adapter.os.killpg", lambda pid, sig: signals.append(sig))
     with pytest.raises(AdapterError, match="timed out after"):
         adapter.execute("connect", {"loc": "DE"})
+    assert signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+
+def test_connect_timeout_stays_bounded_if_helper_keeps_pipes_open(monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
+    process = Mock(pid=123)
+    process.communicate.side_effect = subprocess.TimeoutExpired("connect", 2)
+    process.wait.side_effect = subprocess.TimeoutExpired("connect", 2)
+    monkeypatch.setattr("vpngw_bot.adapter.subprocess.Popen", lambda *a, **kw: process)
+    monkeypatch.setattr("vpngw_bot.adapter.os.killpg", lambda *_: None)
+
+    with pytest.raises(AdapterError, match="timed out after"):
+        SafeAdapter().execute("connect", {"loc": "DE"})
+
+    assert [call.kwargs["timeout"] for call in process.communicate.call_args_list] == [240, 10, 2]
+    process.stdout.close.assert_called_once()
+    process.stderr.close.assert_called_once()
+    process.wait.assert_called_once_with(timeout=2)
+
+
+def test_legacy_speed_button_uses_the_previous_profile_lookup():
+    from unittest.mock import Mock
+
+    service = object.__new__(VpnBotService)
+    service.policy = BotPolicy({123})
+    service.state = Mock()
+    service.state.get_speed_profile.return_value = None
+    service._run_with_progress = AsyncMock()
+    query = SimpleNamespace(
+        data="speed_cloudflare", answer=AsyncMock(), message=SimpleNamespace(reply_text=AsyncMock()),
+    )
+    update = SimpleNamespace(effective_chat=SimpleNamespace(id=123), callback_query=query)
+
+    asyncio.run(service._callback(update, None))
+
+    service.state.get_speed_profile.assert_called_once_with("cloudflare")
+    assert service._run_with_progress.await_args.args[2:] == ("speed", {"profile": "cloudflare"})
 
 
 def test_bot_policy_allows_only_expected_chat_id():

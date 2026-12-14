@@ -67,7 +67,7 @@ telegram_api_curl() {
     shift || return 2
 
     case "$endpoint" in
-        getUpdates|sendMessage|answerCallbackQuery) ;;
+        getMe|getUpdates|sendMessage|answerCallbackQuery) ;;
         *) return 2 ;;
     esac
 
@@ -76,7 +76,16 @@ telegram_api_curl() {
     fi
 
     export -n TG_TOKEN 2>/dev/null || true
-    curl --config <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TG_TOKEN" "$endpoint") "$@"
+    local state=""
+    local -a route=()
+    if [[ -r /run/vpngw-failover/status ]]; then
+        IFS='|' read -r state _ < /run/vpngw-failover/status || :
+        case "${state% }" in
+            Mihomo|blocked|'AdGuard (checking)')
+                route=(--noproxy '' --proxy http://127.0.0.1:7897) ;;
+        esac
+    fi
+    curl -q -4 "${route[@]}" --config <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TG_TOKEN" "$endpoint") "$@"
 }
 
 extract_adguard_update_notice() {
@@ -87,11 +96,11 @@ extract_adguard_update_notice() {
             sed -E $'s/\x1b\\[[0-9;]*[[:alpha:]]//g; s/\r$//; s/^[[:space:]]+//; s/[[:space:]]+$//')
         [[ -n "$clean_line" ]] || continue
         if printf '%s\n' "$clean_line" |
-            grep -qiE 'no (new )?(version|update).*available|not available|up[- ]to[- ]date|обновлен.*не.*доступн|не.*доступн.*обновлен|обновлен(ий|ия|ий нет)|нет .*обновлен'; then
-            continue
-        fi
-        if printf '%s\n' "$clean_line" |
             grep -qiE 'new.*version.*available|version.*available|update.*available|available.*update|нов.*верс.*доступ|доступн.*обновлен|обновлен.*доступн'; then
+            if printf '%s\n' "$clean_line" |
+                grep -qiE '^((no (new )?(version|update).*)|(.*(version|update) (is )?not available[.: ]*)|(up[- ]to[- ]date.*)|(обновлен.*не.*доступн.*)|(не.*доступн.*обновлен.*)|(обновлен(ий нет|ия нет).*)|(нет .*обновлен.*))$'; then
+                continue
+            fi
             printf '%s\n' "$clean_line"
             return 0
         fi
@@ -125,32 +134,94 @@ ensure_stats_dir() {
 }
 
 check_vpn_connectivity() {
-    # Функция принимает один аргумент — имя интерфейса
     local interface="$1"
-    
-    # Защита: если интерфейс не передан, сразу возвращаем ошибку
+    local attempts="${VPNGW_CONNECTIVITY_ATTEMPTS:-2}"
+    local delay="${VPNGW_CONNECTIVITY_DELAY:-2}"
+    local attempt target http_code
+
     if [ -z "$interface" ]; then
         echo "[ERROR] Интерфейс не указан в функции check_vpn_connectivity" >&2
         return 2
     fi
-
-    # Проверяем, существует ли вообще массив CHECK_TARGETS
-    if [ ${#CHECK_TARGETS[@]} -eq 0 ]; then
-        echo "[WARNING] Список CHECK_TARGETS пуст или не задан. Используем хост по умолчанию." >&2
-        local fallback_targets=("1.1.1.1" "8.8.8.8")
-        local targets=("${fallback_targets[@]}")
-    else
-        local targets=("${CHECK_TARGETS[@]}")
+    if [[ ! "$attempts" =~ ^[1-9][0-9]?$ || ! "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        echo "[ERROR] Invalid connectivity retry settings" >&2
+        return 2
     fi
 
-    # Цикл проверки хостов
-    for target in "${targets[@]}"; do
-        if curl -s --interface "$interface" --connect-timeout 5 --max-time 10 "$target" >/dev/null; then
-            return 0 # Успех: хотя бы один хост ответил
+    local -a targets
+    if [ "${#CHECK_TARGETS[@]}" -eq 0 ]; then
+        echo "[WARNING] Список CHECK_TARGETS пуст или не задан. Используем хост по умолчанию." >&2
+        targets=("1.1.1.1" "8.8.8.8")
+    else
+        targets=("${CHECK_TARGETS[@]}")
+    fi
+
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+        if ! ip link show dev "$interface" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+            (( attempt < attempts )) && sleep "$delay"
+            continue
+        fi
+
+        for target in "${targets[@]}"; do
+            if http_code=$(curl -q -4 -fsS --proxy '' --interface "if!$interface" \
+                --connect-timeout 2 --max-time 3 \
+                -o /dev/null -w '%{http_code}' "https://$target" 2>/dev/null) &&
+                [[ "$http_code" =~ ^[23][0-9][0-9]$ ]]; then
+                return 0
+            fi
+        done
+        if (( attempt < attempts )); then
+            sleep "$delay"
         fi
     done
-    
-    return 1 # Ошибка: ни один хост из списка не доступен
+
+    return 1
+}
+
+check_wan_connectivity() {
+    local interface="${1:-${NET_IF:-}}"
+    local attempts="${VPNGW_CONNECTIVITY_ATTEMPTS:-2}"
+    local delay="${VPNGW_CONNECTIVITY_DELAY:-2}"
+    local attempt target http_code
+
+    if [[ -z "$interface" || ! "$attempts" =~ ^[1-9][0-9]?$ ||
+          ! "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        return 2
+    fi
+
+    local -a targets
+    if [ "${#CHECK_TARGETS[@]}" -eq 0 ]; then
+        targets=("1.1.1.1" "8.8.8.8")
+    else
+        targets=("${CHECK_TARGETS[@]}")
+    fi
+
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+        if ip link show dev "$interface" 2>/dev/null | grep -q '<[^>]*UP[^>]*>'; then
+            for target in "${targets[@]}"; do
+                if ping -4 -c 1 -W 2 -I "$interface" "$target" >/dev/null 2>&1; then
+                    return 0
+                fi
+                http_code=$(curl -q -4 -sS --proxy '' --interface "if!$interface" \
+                    --connect-timeout 3 --max-time 7 \
+                    -o /dev/null -w '%{http_code}' "https://$target" 2>/dev/null || true)
+                if [[ "$http_code" =~ ^[1-5][0-9][0-9]$ ]]; then
+                    return 0
+                fi
+            done
+        fi
+        (( attempt < attempts )) && sleep "$delay"
+    done
+    return 1
+}
+
+connectivity_status_allows_recovery() {
+    local status="${1:-}"
+    local priority_check="${2:-false}"
+
+    [[ "$status" -eq 20 ]] || {
+        [[ "$status" -eq 0 && "$priority_check" == true ]]
+    }
 }
 
 
@@ -244,67 +315,103 @@ get_vpn_download_speed() {
     # -w "%{speed_download}" возвращает среднюю скорость в байтах в секунду
     # Таймауты и URL берутся из отдельного root-owned конфигурационного файла
 
-    local -a curl_args=(-s -S -4 --proto '=https' --interface "$interface" --connect-timeout "$connect_timeout" --max-time "$max_time")
+    local -a curl_args=(-q -fsS --globoff -4 --proto '=https' --connect-timeout "$connect_timeout" --max-time "$max_time")
+    case "${VPNGW_MEASURE_ROUTE:-AdGuard}" in
+        Mihomo) curl_args+=(--noproxy '' --proxy socks5://127.0.0.1:7897) ;;
+        AdGuard) curl_args+=(--proxy '' --interface "if!$interface") ;;
+        *) return 1 ;;
+    esac
     if [ -n "$resolve_host" ] && [ -n "$resolve_ip" ]; then
         curl_args+=(--resolve "$resolve_host:443:$resolve_ip")
     fi
-    local speed_result speed_bytes http_code curl_status
-    speed_result=$(curl "${curl_args[@]}" "$test_url" -o /dev/null -w "%{speed_download}|%{http_code}")
-    curl_status=$?
-    speed_bytes="${speed_result%|*}"
-    http_code="${speed_result##*|}"
-
-    # Redirect/error responses are not valid download measurements.
-    if [ "$curl_status" -ne 0 ] || [[ ! "$http_code" =~ ^2[0-9][0-9]$ ]] ||
-        [ -z "$speed_bytes" ] || [ "${speed_bytes%.*}" -eq 0 ]; then
-        echo "0"
-        return 1
-    fi
-
-    # 4. Переводим байты/сек в мегабиты/сек (Традиционный формат спидтестов)
-    # Формула: (Байты * 8) / 1024 / 1024 = Мбит/с
-    local speed_mbps
-    speed_mbps=$(awk "BEGIN {print ($speed_bytes * 8) / 1024 / 1024}")
-    
-    # Округляем до двух знаков после запятой
-    printf "%.2f" "$speed_mbps"
-    return 0
+    local stats rc=0
+    stats=$(LC_ALL=C curl "${curl_args[@]}" -o /dev/null \
+        -w '%{speed_download} %{http_code} %{size_download} %{time_total}' "$test_url") || rc=$?
+    # A time-limited sample is usable once enough of a successful response arrived.
+    LC_ALL=C awk -v rc="$rc" '
+        NF == 4 && $2 ~ /^2[0-9][0-9]$/ && $1 > 0 && $3 > 0 &&
+            (rc == 0 || (rc == 28 && $3 >= 65536 && $4 >= 1)) {
+                printf "%.2f", $1 * 8 / 1000000; ok=1
+            }
+        END { exit !ok }
+    ' <<< "$stats"
 }
-
-# ПРОВЕРКА ГЕОЛОКАЦИИ
 
 check_geo() {
-    local interface="$1"
-    local detail="${2:-}"
-    
-    # Защита от пустого интерфейса
-    if [ -z "$interface" ]; then
-        return 1
+    local interface="${1:-}" mode="${2:-country}"
+    [[ -n "$interface" ]] || return 1
+    local -a args=(-q -4fsS --connect-timeout 3 --max-time 8)
+    case "${VPNGW_MEASURE_ROUTE:-AdGuard}" in
+        Mihomo) args+=(--noproxy '' --proxy socks5://127.0.0.1:7897) ;;
+        AdGuard) args+=(--proxy '' --interface "if!$interface") ;;
+        *) return 1 ;;
+    esac
+    local url response parsed country city address label
+    local -a reports=()
+    for url in https://ipwho.is/ https://ipinfo.io/json; do
+        response=$(curl "${args[@]}" "$url") || continue
+        parsed=$(python3 -c '
+import ipaddress, json, re, sys
+try:
+    d = json.load(sys.stdin)
+    code = d.get("country_code") or d.get("country")
+    if d.get("success") is False or not re.fullmatch("[A-Z]{2}", code or ""):
+        sys.exit(1)
+    city = " ".join(str(d.get("city") or "").replace("|", " ").split())
+    print(code, city, ipaddress.IPv4Address(d["ip"]), sep="|")
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+' <<< "$response") || continue
+        IFS='|' read -r country city address <<< "$parsed"
+        case "$mode" in
+            country) printf '%s\n' "$country"; return 0 ;;
+            detail) printf '%s|%s\n' "$country" "$city"; return 0 ;;
+            exit) printf '%s|%s\n' "$country" "$address"; return 0 ;;
+            report)
+                if [[ $url == https://ipwho.is/ ]]; then label=IPWho; else label=IPinfo; fi
+                reports+=("$label: ${city:+$city }($country), $address")
+                ;;
+            *) return 2 ;;
+        esac
+    done
+    if (( ! ${#reports[@]} )); then
+        [[ $mode == report ]] || return 1
+        local trace
+        trace=$(curl "${args[@]}" https://1.1.1.1/cdn-cgi/trace) || return 1
+        python3 -c '
+import ipaddress, sys
+fields = dict(line.rstrip().split("=", 1) for line in sys.stdin if "=" in line)
+try:
+    print("Cloudflare:", ipaddress.IPv4Address(fields["ip"]), fields.get("loc", ""))
+except (KeyError, ValueError):
+    sys.exit(1)
+' <<< "$trace"
+        return
     fi
-
-    # Выполняем запрос через указанный интерфейс
-    local geo_raw
-    geo_raw=$(timeout 15s curl -sL --interface "$interface" "http://ip-api.com/line/?fields=status,countryCode,city,query" | tr -d '\r')
-    
-    local g_status
-    g_status=$(echo "$geo_raw" | sed -n '1p')
-    local g_country
-    g_country=$(echo "$geo_raw" | sed -n '2p' | tr '[:lower:]' '[:upper:]')
-    local g_city
-    g_city=$(echo "$geo_raw" | sed -n '3p')
-
-    if [ "$g_status" = "success" ] && [ -n "$g_country" ]; then
-        if [ "$detail" = "detail" ] && [ -n "$g_city" ]; then
-            printf '%s|%s\n' "$g_country" "$g_city"
-        else
-            echo "$g_country"
-        fi
-        return 0
-    fi
-    
-    return 1
+    printf '%s' "${reports[0]}"
+    if (( ${#reports[@]} > 1 )); then printf '; %s' "${reports[1]}"; fi
+    printf '\n'
 }
 
+
+# Read the last completed probe cycle without running another download.
+get_vpn_watchdog_report() {
+    local state file=/run/vpngw-failover/checks age modified
+    state=$(systemctl is-active vpngw-failover.service 2>/dev/null) || :
+    if [[ $state != active ]]; then
+        printf 'Сторож: %s. Маршрут не подтверждён.\n' "${state:-состояние неизвестно}"
+    elif modified=$(stat -c %Y "$file" 2>/dev/null); then
+        age=$(( $(date +%s) - modified ))
+        if (( age >= 0 && age <= 45 )); then
+            printf 'Сторож: работает\n'
+            cat "$file" || printf 'Результат проверки недоступен\n'
+        else
+            printf 'Сторож: работает, данные проверки устарели. Маршрут не подтверждён.\n'
+        fi
+    else
+        printf 'Сторож: работает, ожидается результат проверки.\n'
+    fi
+}
 
 # --- СИСТЕМНЫЕ ФУНКЦИИ (Будут доступны везде) ---
 

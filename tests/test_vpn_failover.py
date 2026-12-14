@@ -1,0 +1,88 @@
+from concurrent.futures import Future
+import importlib.util
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "vpn-failover.py"
+SPEC = importlib.util.spec_from_file_location("vpn_failover", SCRIPT)
+failover = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(failover)
+
+
+class FailoverHealthTests(unittest.TestCase):
+    def test_short_outage_does_not_trigger_failover(self):
+        health = failover.Health(fail_after=10, recover_after=25)
+        self.assertFalse(health.update(False, 3, 0))
+        self.assertFalse(health.update(False, 9, 6))
+        self.assertFalse(health.update(True, 10, 9))
+        self.assertFalse(health.update(False, 13, 10))
+
+    def test_failover_requires_sustained_failure_and_recovery(self):
+        health = failover.Health(fail_after=10, recover_after=25)
+        self.assertFalse(health.update(False, 3, 0))
+        self.assertTrue(health.update(False, 10, 7))
+        self.assertTrue(health.update(True, 11, 10))
+        self.assertTrue(health.update(False, 36, 33))
+        self.assertTrue(health.update(True, 37, 36))
+        self.assertTrue(health.update(True, 61, 60))
+        self.assertFalse(health.update(True, 62, 61))
+
+
+class RoutingModeTests(unittest.TestCase):
+    def test_force_proxy_with_healthy_tunnel_then_return_to_auto(self):
+        with TemporaryDirectory() as runtime:
+            path = Path(runtime)
+            mode = path / "force-proxy"
+            mode.touch()
+            routes = []
+
+            def finish_cycle(*_):
+                state = (path / "status").read_text().split(" | ")[0]
+                apply = routing.return_value.apply
+                routes.append((state, apply.call_args.args))
+                apply.reset_mock()
+                if len(routes) == 2:
+                    mode.unlink()
+
+            with (
+                patch.object(failover, "RUNTIME", path),
+                patch.object(failover, "OWNED", path / "routing-owned"),
+                patch.object(failover, "LISTENER_OWNED", path / "listener-owned"),
+                patch("sys.argv", [str(SCRIPT), "--apply", "--dns-uid", "123"]),
+                patch.object(failover.os, "geteuid", return_value=0),
+                patch.object(failover, "gateway_targets", return_value=("1.1.1.1",)),
+                patch.object(failover, "run", return_value=SimpleNamespace(stdout="root")),
+                patch.object(failover, "Routing") as routing,
+                patch.object(failover, "probe", side_effect=[True, True, True, False, True]),
+                patch.object(failover, "transparent_ready", return_value=True),
+                patch.object(failover, "cleanup"),
+                patch.object(failover.signal, "signal"),
+                patch.object(failover, "threading") as threading_module,
+            ):
+                stop = threading_module.Event.return_value
+                stop.is_set.side_effect = [False, False, False, True]
+                stop.wait.side_effect = finish_cycle
+                failover.main()
+
+            self.assertEqual(routes, [
+                ("Mihomo", (True, True, True)),
+                ("blocked", (True, False, True)),
+                ("AdGuard", (False, False, False)),
+            ])
+
+    def test_https_probe_keeps_a_success_when_another_target_times_out(self):
+        timed_out = Future()
+        timed_out.set_exception(subprocess.TimeoutExpired("curl", 5))
+        succeeded = Future()
+        succeeded.set_result(SimpleNamespace(returncode=0))
+        pool = SimpleNamespace(submit=None)
+        with patch.object(pool, "submit", side_effect=[timed_out, succeeded]):
+            self.assertTrue(failover.probe(pool, ("1.1.1.1", "8.8.8.8")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,31 @@ fi
 
 NOW_SEC=$(date +%s)
 
+if [[ ${1:-} == --sample-proxy ]]; then
+    targets=("${CHECK_TARGETS[@]}")
+    if (( ${#targets[@]} == 0 )); then
+        targets=(1.1.1.1 8.8.8.8)
+    fi
+    healthy=0
+    speed=-
+    for target in "${targets[@]:0:2}"; do
+        if curl -q -4fsS --noproxy '' --proxy socks5://127.0.0.1:7897 \
+            --connect-timeout 2 --max-time 3 -o /dev/null "https://$target"; then
+            healthy=1
+            speed=$(VPNGW_MEASURE_ROUTE=Mihomo get_vpn_download_speed "$VPN_IF" "" \
+                "${VPNGW_PROXY_SAMPLE_URL:-https://speed.cloudflare.com/__down?bytes=1048576}" 2 5) || speed=-
+            break
+        fi
+    done
+    printf '%s %s %s\n' "$NOW_SEC" "$healthy" "$speed" \
+        >> "$STATS_DIR/report-proxy.$((NOW_SEC / 3600))"
+    exit $?
+fi
+
+REPORT_FORMATTER="$(dirname -- "${BASH_SOURCE[0]}")/vpn-report.py"
+python3 "$REPORT_FORMATTER" --prune "$STATS_DIR" "$NOW_SEC" "${REPORT_TG_INTERVAL:-60}" ||
+    log_message "WARNING: Could not prune report history." "REPORT"
+
 # Функция проверки индивидуальных интервалов времени отправки
 should_send() {
     local enabled="$1"
@@ -43,7 +68,7 @@ should_send() {
 
     local last_send
     last_send=$(cat "$label_file" 2>/dev/null || echo 0)
-    local elapsed_min=$(( (NOW_SEC - last_send) / 60 ))
+    local elapsed_min=$(( NOW_SEC / 60 - last_send / 60 ))
 
     if [ "$elapsed_min" -ge "$interval_min" ]; then
         return 0
@@ -57,14 +82,10 @@ TIME_NOW=$(date "+%H:%M")
 TIME_RANGE="$(date -d '1 hour ago' '+%H:00') - $(date '+%H:00')"
 
 # --- ВСТРОЕННЫЙ ВАШ НАДЕЖНЫЙ БЛОК ГЕО-ДАННЫХ ---
-GEO_RAW=$(timeout 15s curl -sL --interface "$VPN_IF" "http://ip-api.com/line/?fields=status,countryCode,query" | tr -d '\r')
-
-G_STATUS=$(echo "$GEO_RAW" | sed -n '1p')
-if [ "$G_STATUS" = "success" ]; then
-    CUR_ISO=$(echo "$GEO_RAW" | sed -n '2p' | tr '[:lower:]' '[:upper:]')
-    CUR_IP=$(echo "$GEO_RAW" | sed -n '3p')
+if GEO_RAW=$(check_geo "$VPN_IF" exit); then
+    IFS='|' read -r CUR_ISO CUR_IP <<< "$GEO_RAW"
 else
-    CUR_IP="offline"
+    CUR_IP="unknown"
     CUR_ISO="??"
 fi
 # -----------------------------------------------
@@ -82,13 +103,10 @@ DISK_PCT=$(echo "$DISK_INFO" | awk '{print $5}' | tr -d '%')
 DISK_PCT_FREE=$(( 100 - DISK_PCT ))
 
 # Статистика и инфраструктура
-# Безопасный подсчет количества записей в ipset
-if sudo ipset list "$IPSET_NAME" >/dev/null 2>&1; then
-    RESET_COUNT=$(sudo ipset list "$IPSET_NAME" | grep "Number of entries" | awk '{print $4}')
-    [ -n "$RESET_COUNT" ] && IPSET_COUNT="$RESET_COUNT" || IPSET_COUNT="0"
-else
-    IPSET_COUNT="0"
-fi
+IPSET_COUNT=$(LC_ALL=C sudo ipset list "${RU_FEED_SET:-vpngw_ru_feed}" -terse 2>/dev/null |
+    awk '/^Number of entries:/ {print $4}')
+IPSET_COUNT=${IPSET_COUNT:-н/д}
+CACHE_COUNT=$(awk 'NF && !seen[$1]++ {count++} END {print count+0}' "$IPSET_CACHE" 2>/dev/null) || CACHE_COUNT=н/д
 
 CHECKS=$(cat "$STATS_DIR/cnt_checks" 2>/dev/null || echo 0)
 SUCCESS=$(cat "$STATS_DIR/cnt_success" 2>/dev/null || echo 0)
@@ -108,35 +126,25 @@ fi
 
 # === 2. БЛОК ОТПРАВКИ В TELEGRAM ===
 if should_send "$REPORT_TO_TG" "$REPORT_TG_INTERVAL" "$TG_LAST_SEND_FILE"; then
-    REPORT="🖥 *$SYSTEM_NAME* | 📊 *Отчет за $REPORT_TG_INTERVAL мин*
-📅 $DATE_NOW | 🕒 $TIME_NOW
-🌐 *VPN:* $CUR_IP ($CUR_ISO)
---------------------------
-📊 *Статистика:*
-🔑 Статус аккаунта: *$AUTH_STATE*
-✅ Успешных проверок: *$SUCCESS / $CHECKS*
-🔄 Переподключений: *$RECON*
-🌡 Температура CPU: *$CPU_TEMP°C*
-🇷🇺 База RU-IP: *$IPSET_COUNT записей*
-
-🧠 *Оперативная память:*
-Свободно: *$MEM_FREE МБ ($MEM_PCT%)*
-
-💾 *Внешний диск (Логи):*
-Свободно: *$DISK_FREE ($DISK_PCT_FREE%)*
-
-⏱ Аптайм: *$UPTIME*"
-
-    send_tg "$REPORT"
-    echo "$NOW_SEC" > "$TG_LAST_SEND_FILE"
-    log_message "Report successfully sent to Telegram (Interval: ${REPORT_TG_INTERVAL}m)" "REPORT"
+    if REPORT=$(python3 "$REPORT_FORMATTER" \
+        "$STATS_DIR" "$NOW_SEC" "$REPORT_TG_INTERVAL" "$SYSTEM_NAME" "$CUR_IP" "$CUR_ISO" \
+        "$AUTH_STATE" "$CPU_TEMP" "$MEM_FREE" "$MEM_PCT" "$DISK_FREE" "$DISK_PCT_FREE" "$IPSET_COUNT" "$CACHE_COUNT"); then
+        send_tg "$REPORT"
+        echo "$NOW_SEC" > "$TG_LAST_SEND_FILE"
+        log_message "Telegram report submitted (Interval: ${REPORT_TG_INTERVAL}m)" "REPORT"
+    else
+        log_message "ERROR: Could not format Telegram report." "REPORT"
+    fi
 
     ADG_STATUS_OUTPUT=$(timeout 15s "$ADG_BIN" status 2>&1 || true)
     if ADG_UPDATE_NOTICE=$(printf '%s\n' "$ADG_STATUS_OUTPUT" | extract_adguard_update_notice); then
-        send_tg "⬆️ *[$SYSTEM_NAME]* AdGuard VPN CLI сообщает о доступном обновлении:
+        if send_tg "⬆️ *[$SYSTEM_NAME]* AdGuard VPN CLI сообщает о доступном обновлении:
 
-$ADG_UPDATE_NOTICE"
-        log_message "AdGuard VPN CLI update notification sent." "REPORT"
+$ADG_UPDATE_NOTICE"; then
+            log_message "AdGuard VPN CLI update notification submitted." "REPORT"
+        else
+            log_message "ERROR: AdGuard VPN CLI update notification could not be sent; it may still be queued." "REPORT"
+        fi
     fi
 fi
 
@@ -155,7 +163,7 @@ if should_send "$REPORT_TO_EMAIL" "$REPORT_EMAIL_INTERVAL" "$EM_LAST_SEND_FILE";
 ✅ Всего проверок в базе: $SUCCESS / $CHECKS
 🔄 Переподключений за период: $RECON
 🌡 Температура CPU: $CPU_TEMP°C
-🇷🇺 Объем базы RU-IP: $IPSET_COUNT записей
+🇷🇺 Объем базы RU-IP: $IPSET_COUNT подсетей в работе · $CACHE_COUNT в кэше
 🧠 Свободная RAM: $MEM_FREE МБ ($MEM_PCT%)
 💾 Свободно на Flash: $DISK_FREE ($DISK_PCT_FREE%)"
 

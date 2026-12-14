@@ -2,3 +2,6 @@ Cmnd_Alias VPNGW_SWITCH = /usr/local/sbin/vpngw-root-switch RO, \
     /usr/local/sbin/vpngw-root-switch DE, \
     /usr/local/sbin/vpngw-root-switch FI
 vpngw-bot ALL=(root) NOPASSWD: VPNGW_SWITCH
+Cmnd_Alias VPNGW_ROUTE = /usr/local/bin/vpngw/vpn-failover.py --set-mode proxy, \
+    /usr/local/bin/vpngw/vpn-failover.py --set-mode auto
+vpngw-bot ALL=(root) NOPASSWD: VPNGW_ROUTE

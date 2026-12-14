@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh V2Fly Russian domain rules daily
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* 02:10:00
+Persistent=true
+[Install]
+WantedBy=timers.target
