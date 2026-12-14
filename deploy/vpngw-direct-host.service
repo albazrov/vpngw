@@ -1,0 +1,11 @@
+[Unit]
+Description=Direct WAN routing for designated VPN endpoints
+Before=dnsmasq.service vpngw-failover.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/vpngw/vpn-direct-host.sh
+
+[Install]
+WantedBy=multi-user.target

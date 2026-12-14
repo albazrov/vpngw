@@ -172,6 +172,7 @@ class Routing:
         protected = [
             f'iifname != "{self.lan}" return',
             f"ip saddr != {{ {clients} }} return",
+            "meta mark 0x56504703 return",  # Explicit WAN host, including forced proxy mode.
             "fib daddr type local return",
             "ip daddr { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, "
             "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } return",

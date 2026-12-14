@@ -68,6 +68,7 @@ ROOT_SCRIPTS=(
   vpn-bypass-update.sh
   vpn-email-send.sh
   vpn-failover.py
+  vpn-direct-host.sh
   vpn-functions.sh
   vpn-hourly-report.sh
   vpn-hw-check.sh
@@ -163,8 +164,17 @@ if systemctl cat vpn-tg-bot.service >/dev/null 2>&1; then
 fi
 rm -f /usr/local/bin/vpngw/vpn-tg-bot.sh
 install -o root -g root -m 0644 /home/pi/app/vpngw/deploy/vpngw-{proxy-sample,v2fly-ru}.{service,timer} /etc/systemd/system/
+install -o root -g root -m 0644 /home/pi/app/vpngw/deploy/vpngw-direct-host.nft /etc/vpngw/direct-host.nft
+install -o root -g root -m 0644 /home/pi/app/vpngw/deploy/vpngw-direct-host.service /home/pi/app/vpngw/deploy/vpngw-direct-host-dns.{service,timer} /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now vpngw-proxy-sample.timer vpngw-v2fly-ru.timer
+systemctl enable vpngw-direct-host.service
+systemctl restart vpngw-direct-host.service
+if ! cmp -s /home/pi/app/vpngw/deploy/vpngw-direct-host.conf /etc/dnsmasq.d/vpngw-direct-host.conf; then
+  dnsmasq --test --conf-file=/home/pi/app/vpngw/deploy/vpngw-direct-host.conf
+  install -o root -g root -m 0644 /home/pi/app/vpngw/deploy/vpngw-direct-host.conf /etc/dnsmasq.d/
+  systemctl restart dnsmasq.service
+fi
+systemctl enable --now vpngw-direct-host-dns.timer vpngw-proxy-sample.timer vpngw-v2fly-ru.timer
 if systemctl is-active --quiet vpngw-failover.service; then
   systemctl try-restart vpngw-failover.service
 fi

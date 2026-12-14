@@ -1,0 +1,19 @@
+table inet vpngw_direct_host {
+    set direct4 { type ipv4_addr; flags timeout; timeout 1d; }
+    set direct6 { type ipv6_addr; flags timeout; timeout 1d; }
+
+    chain prerouting {
+        type filter hook prerouting priority -145; policy accept;
+        ip daddr @direct4 counter meta mark set 0x56504703
+        ip6 daddr @direct6 counter meta mark set 0x56504703
+    }
+    chain output {
+        type route hook output priority -145; policy accept;
+        ip daddr @direct4 counter meta mark set 0x56504703
+        ip6 daddr @direct6 counter meta mark set 0x56504703
+    }
+    chain postrouting {
+        type nat hook postrouting priority 98; policy accept;
+        meta nfproto ipv4 meta mark 0x56504703 masquerade
+    }
+}

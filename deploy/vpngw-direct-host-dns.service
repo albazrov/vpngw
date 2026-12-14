@@ -1,0 +1,9 @@
+[Unit]
+Description=Resolve the direct WAN endpoint through the gateway DNS
+After=dnsmasq.service vpngw-direct-host.service
+Requires=vpngw-direct-host.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/dig +time=2 +tries=1 +short @127.0.0.1 ivas08.netcraze.pro A
+ExecStart=/usr/bin/dig +time=2 +tries=1 +short @127.0.0.1 ivas08.netcraze.pro AAAA

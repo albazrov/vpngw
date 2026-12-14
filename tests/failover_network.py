@@ -82,6 +82,18 @@ with tempfile.TemporaryDirectory() as work:
         egress_pair("tun0", "tunpeer", 10)
         r.apply(False, False)
         assert emits_probe("tunpeer"), "healthy traffic must pass through AdGuard"
+        # The named WAN exception must also survive manual proxy and blocked mode.
+        m.run("nft", "-f", "deploy/vpngw-direct-host.nft")
+        ip("addr", "add", "198.51.100.2/32", "dev", "wan0")
+        ip("route", "add", "198.51.100.10/32", "dev", "wan0", "table", "100")
+        ip("rule", "add", "pref", "98", "fwmark", "0x56504703", "lookup", "100")
+        m.run("nft", "add", "element", "inet", "vpngw_direct_host", "direct4", "{ 198.51.100.10 }")
+        for dns_wan, fallback, forced in [(False, False, False), (True, True, True), (True, False, True)]:
+            r.apply(dns_wan, fallback, forced)
+            assert emits_probe("wanpeer"), "direct host failed to reach WAN"
+        m.run("nft", "delete", "table", "inet", "vpngw_direct_host")
+        ip("route", "del", "198.51.100.10/32", "dev", "wan0", "table", "100")
+        r.apply(False, False)
         ip("link", "del", "tun0")
         assert not emits_probe("wanpeer"), "traffic escaped before failover detection"
         r.apply(True, False)
