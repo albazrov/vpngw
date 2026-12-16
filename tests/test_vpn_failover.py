@@ -33,6 +33,21 @@ class FailoverHealthTests(unittest.TestCase):
 
 
 class RoutingModeTests(unittest.TestCase):
+    def test_only_automatic_route_changes_queue_notifications(self):
+        with patch.object(failover, "run") as run:
+            failover.notify_route_change(None, "AdGuard", False)
+            failover.notify_route_change("AdGuard", "Mihomo", True)
+            failover.notify_route_change("AdGuard", "Mihomo", False)
+            failover.notify_route_change("Mihomo", "Mihomo", False)
+            failover.notify_route_change("Mihomo", "AdGuard", False)
+
+        calls = [call.args[1:] for call in run.call_args_list]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "--queue-only")
+        self.assertIn("переключены на Mihomo", calls[0][1])
+        self.assertEqual(calls[1][0], "--queue-only")
+        self.assertIn("переключены обратно на AdGuard", calls[1][1])
+
     def test_force_proxy_with_healthy_tunnel_then_return_to_auto(self):
         with TemporaryDirectory() as runtime:
             path = Path(runtime)

@@ -29,6 +29,11 @@ else
     exit 1
 fi
 
+queue_only=0
+if [[ ${1:-} == --queue-only ]]; then
+    queue_only=1
+    shift
+fi
 MESSAGE="${1:-}"
 umask 077
 install -d -o root -g root -m 0700 -- "$QUEUE_DIR" || exit 1
@@ -42,6 +47,7 @@ if [[ -n $MESSAGE ]]; then
         exit 1
     fi
 fi
+(( queue_only == 0 )) || exit 0
 exec 7>"$QUEUE_DIR/.send.lock" || exit 1
 flock -n 7 || exit 0
 

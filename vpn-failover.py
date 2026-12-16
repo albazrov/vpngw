@@ -286,6 +286,24 @@ class Health:
         return self.outage
 
 
+def notify_route_change(previous, current, forced):
+    if forced or previous == current:
+        return
+    if current == "Mihomo":
+        message = "⚠️ Туннель AdGuard недоступен. Клиенты IPv4 переключены на Mihomo."
+    elif current == "blocked":
+        message = "⚠️ Туннель AdGuard недоступен. Переключиться на резерв Mihomo не удалось."
+    elif current == "AdGuard" and previous in {"Mihomo", "blocked"}:
+        message = "✅ Туннель AdGuard восстановлен. Клиенты IPv4 переключены обратно на AdGuard."
+    else:
+        return
+    sender = Path(__file__).resolve().with_name("vpn-tg-send.sh")
+    try:
+        run(str(sender), "--queue-only", message)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        logging.warning("Could not queue route notification: %s", exc)
+
+
 def record_route(state, now):
     with (RUNTIME / f"report-route.{now // 3600}").open("a") as history:
         history.write(f"{now} {state}\n")
@@ -388,6 +406,7 @@ def main():
     proxy_ok = False
     proxy_checked_at = ""
     state = None
+    notification_route = None
     recorded_route = None
     active = False
     configured = False
@@ -452,6 +471,9 @@ def main():
                             logging.warning("Could not save report route history: %s", exc)
                     publish_checks(new_state, healthy, proxy_ok, proxy_checked_at,
                                    forced, tunnel_checked_at)
+                    if new_state != "AdGuard (checking)":
+                        notify_route_change(notification_route, new_state, forced)
+                        notification_route = new_state if not forced else None
                 stop.wait(max(0, 2 - (time.monotonic() - started)))
     finally:
         if configured:

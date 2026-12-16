@@ -123,7 +123,12 @@ check_internet() {
         debug_log "VPN interface $VPN_IF is still missing after repeated checks."
     fi
 
-    check_state_change "vpn" "$vpn_ok" "" "⚠️ Туннель VPN упал!"
+    local vpn_alert="⚠️ Туннель VPN упал!"
+    if systemctl is-active --quiet vpngw-failover.service &&
+       [[ -f /run/vpngw-failover/scope ]]; then
+        vpn_alert=""
+    fi
+    check_state_change "vpn" "$vpn_ok" "" "$vpn_alert"
 
     [ "$vpn_ok" -eq 1 ] && return 0 || return 20
 }
