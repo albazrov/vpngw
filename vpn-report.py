@@ -56,7 +56,7 @@ def watchdog(now):
         health = json.loads((RUNTIME / "report-health").read_text())
         if (type(health["forced"]) is bool and type(health["checked_at"]) is int
                 and 0 <= now - health["checked_at"] <= 45 and health["state"] in {
-            "AdGuard", "AdGuard (checking)", "Mihomo", "blocked",
+            "AdGuard", "AdGuard (checking)", "Mihomo", "blocked", "waiting-link",
         }):
             return health
     except (OSError, ValueError, KeyError, TypeError):
@@ -81,7 +81,7 @@ def render(stats, now, interval, system, ip, country, auth, cpu, ram, ram_pct, d
     passed, checks, reconnects, transitions, samples, speeds, latest = summarize(stats, start, end)
     health = watchdog(int(time.time()))
     route_labels = {"AdGuard": "AdGuard", "AdGuard (checking)": "AdGuard (проверяется)",
-                    "Mihomo": "Mihomo", "blocked": "заблокирован"}
+                    "Mihomo": "Mihomo", "blocked": "заблокирован", "waiting-link": "ожидание интерфейса"}
     route = route_labels[health["state"]] if health else "нет свежих данных"
     forced = health and health["forced"]
     active_proxy = health and health["state"] == "Mihomo"

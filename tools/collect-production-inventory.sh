@@ -193,15 +193,6 @@ show_command "iptables rules" iptables-save
 show_command "IPv6 iptables rules" ip6tables-save
 show_command "nftables ruleset" nft list ruleset
 
-section "Docker state"
-if command -v docker >/dev/null 2>&1; then
-    docker version 2>&1 || true
-    docker compose version 2>&1 || true
-    docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>&1 || true
-else
-    printf 'docker is not installed\n'
-fi
-
 section "Collection complete"
 printf 'Review and redact internal topology before sharing this file. Never add raw config contents, process argv, tokens, passwords, auth URLs or unredacted unit files to the repository.\n'
 
@@ -226,14 +217,6 @@ BOT_UNIT_FACTS=$(systemctl show "$BOT_UNIT" --no-pager \
     -p WorkingDirectory -p RuntimeDirectory -p NoNewPrivileges -p PrivateTmp \
     -p ProtectSystem -p ProtectHome -p ReadWritePaths -p ReadOnlyPaths \
     -p CapabilityBoundingSet -p AmbientCapabilities 2>&1 || true)
-DOCKER_VERSION="not installed"
-DOCKER_COMPOSE_VERSION="not installed"
-DOCKER_CONTAINERS="not installed"
-if command -v docker >/dev/null 2>&1; then
-    DOCKER_VERSION=$(docker version --format '{{.Server.Version}}' 2>/dev/null || printf 'installed; daemon unavailable')
-    DOCKER_COMPOSE_VERSION=$(docker compose version --short 2>/dev/null || printf 'plugin unavailable')
-    DOCKER_CONTAINERS=$(docker ps --format '{{.Names}} | {{.Image}} | {{.Status}}' 2>/dev/null || printf 'daemon unavailable')
-fi
 PRODUCTION_REPO_HEAD=$(git -C /usr/local/bin/vpngw rev-parse --short HEAD 2>/dev/null || printf 'not a git checkout / unknown')
 file_sha256() {
     local path="$1"
@@ -330,9 +313,6 @@ done <<< "$CRONTAB_SAFE")
     printf -- '- Source `vpn-functions.sh` SHA-256: `%s`\n' "$SOURCE_FUNCTIONS_SHA256"
     printf -- '- `vpn-functions.sh` matches source: **%s**\n' "$FUNCTIONS_PAYLOAD_MATCH"
     printf -- '- Supported bot unit matches source: **%s**\n' "$SUPPORTED_BOT_PAYLOAD_MATCH"
-    printf -- '- Docker Engine: `%s`\n' "$DOCKER_VERSION"
-    printf -- '- Docker Compose: `%s`\n' "$DOCKER_COMPOSE_VERSION"
-    printf -- '- Running containers (name | image | state):\n\n```text\n%s\n```\n\n' "$DOCKER_CONTAINERS"
 
     printf '## File metadata (no file contents)\n\n```text\n%s\n%s\n```\n\n' \
         "$CONFIG_METADATA" "$FUNCTIONS_METADATA"
