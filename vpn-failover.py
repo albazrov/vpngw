@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import pwd
 import json
+import math
 import logging
 import os
 from pathlib import Path
@@ -29,7 +30,10 @@ CGROUP = "system.slice/mihomo-cli.service"
 RUNTIME = Path("/run/vpngw-failover")
 OWNED = RUNTIME / "routing-owned"
 LISTENER_OWNED = RUNTIME / "listener-owned"
+DEFAULT_DNS_UPSTREAMS = ("8.8.8.8", "8.8.4.4")
 DEFAULT_TARGETS = ("1.1.1.1", "8.8.8.8")
+DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
+SLOW_SPEED_RECHECK_SEC = 30
 
 
 def gateway_targets():
@@ -67,6 +71,40 @@ def probe(pool, targets, *options):
     return healthy
 
 
+def lan_link_ready(interface):
+    try:
+        return (Path("/sys/class/net") / interface / "carrier").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def ensure_wan_route(interface):
+    show = ("ip", "-4", "route", "show", "table", "100", "default")
+    if run(*show, check=False).stdout.strip():
+        return True
+
+    config = run("bash", "-c",
+                 'source /etc/vpn-gw.conf || exit 1; printf "%s\\n" "${NET_IF:-}" "${GATEWAY:-}"',
+                 check=False)
+    if config.returncode:
+        return False
+    fields = config.stdout.splitlines()
+    if len(fields) != 2 or fields[0] != interface:
+        return False
+    try:
+        gateway = str(ipaddress.IPv4Address(fields[1]))
+    except ValueError:
+        return False
+
+    # A concurrent bypass update can restore the same route first.
+    result = run("ip", "-4", "route", "add", "default", "via", gateway,
+                 "dev", interface, "table", "100", check=False)
+    if result.returncode == 0:
+        logging.info("Restored WAN table 100 default via %s dev %s", gateway, interface)
+        return True
+    return bool(run(*show, check=False).stdout.strip())
+
+
 def mihomo_config(socket, **patch):
     args = ()
     if patch:
@@ -99,27 +137,29 @@ def transport_rules(uid, port):
     return (("108", *selector, "lookup", "100"), ("109", *selector, "unreachable"))
 
 
-def dns_rules(uid):
+def dns_rules(uid, upstreams=DEFAULT_DNS_UPSTREAMS):
     return [
         (str(104 + i * 2 + j), "iif", "lo", "uidrange", f"{uid}-{uid}",
          "to", resolver, "ipproto", protocol, "dport", "53", "lookup", "100")
-        for i, resolver in enumerate(("8.8.8.8", "8.8.4.4"))
+        for i, resolver in enumerate(upstreams)
         for j, protocol in enumerate(("udp", "tcp"))
     ]
 
 
 class Routing:
-    def __init__(self, lan, clients, bypass_mark, dns_uid, tun="tun0"):
+    def __init__(self, lan, clients, bypass_mark, dns_uid, tun="tun0",
+                 dns_upstreams=DEFAULT_DNS_UPSTREAMS):
         self.tun = tun
         self.lan = lan
         self.clients = clients
         self.bypass_mark = bypass_mark
         self.dns_uid = dns_uid
+        self.dns_upstreams = dns_upstreams
         self.applied = None
 
     def setup(self, transport=None):
         rules = (*transport_rules(*transport), *RULES) if transport else RULES
-        for priority, *_ in (*dns_rules(self.dns_uid), *rules):
+        for priority, *_ in (*dns_rules(self.dns_uid, self.dns_upstreams), *rules):
             if run("ip", "-4", "rule", "show", "pref", priority).stdout.strip():
                 raise RuntimeError(f"IPv4 rule priority {priority} is already in use")
         route = run("ip", "-4", "route", "show", "table", str(LOCAL_TABLE),
@@ -134,7 +174,11 @@ class Routing:
 
         snapshot = OWNED.with_suffix(".tmp")
         try:
-            snapshot.write_text(json.dumps({"transport": transport, "dns_uid": self.dns_uid}))
+            snapshot.write_text(json.dumps({
+                "transport": transport,
+                "dns_uid": self.dns_uid,
+                "dns_upstreams": self.dns_upstreams,
+            }))
             snapshot.replace(OWNED)
         finally:
             snapshot.unlink(missing_ok=True)
@@ -157,7 +201,7 @@ class Routing:
         # Marking in OUTPUT is too late for filters matching the original oif.
         was_dns_wan = self.applied is not None and self.applied[0]
         if dns_wan and not was_dns_wan:
-            for priority, *selector in dns_rules(self.dns_uid):
+            for priority, *selector in dns_rules(self.dns_uid, self.dns_upstreams):
                 run("ip", "-4", "rule", "add", "pref", priority, *selector)
 
         output = []
@@ -165,7 +209,8 @@ class Routing:
             output.append(f'socket cgroupv2 level 2 "{CGROUP}" '
                           f'fib daddr type != local counter meta mark set {WAN_MARK}')
         if dns_wan:
-            output.append(f"meta skuid {self.dns_uid} ip daddr {{ 8.8.8.8, 8.8.4.4 }} "
+            upstreams = ", ".join(self.dns_upstreams)
+            output.append(f"meta skuid {self.dns_uid} ip daddr {{ {upstreams} }} "
                           f"meta l4proto {{ tcp, udp }} th dport 53 meta mark set {WAN_MARK}")
 
         clients = ", ".join(map(str, self.clients))
@@ -219,7 +264,7 @@ class Routing:
             batch += "\n".join(rules) + "\n}\n"
         run("nft", "-f", "-", data=batch + "}\n")
         if was_dns_wan and not dns_wan:
-            for priority, *selector in dns_rules(self.dns_uid):
+            for priority, *selector in dns_rules(self.dns_uid, self.dns_upstreams):
                 run("ip", "-4", "rule", "del", "pref", priority, *selector)
         self.applied = state
 
@@ -231,7 +276,8 @@ def cleanup(socket):
         transport = record.get("transport") if isinstance(record, dict) else record
         rules = (*transport_rules(*transport), *RULES) if transport else RULES
         if isinstance(record, dict):
-            rules = (*dns_rules(record["dns_uid"]), *rules)
+            upstreams = record.get("dns_upstreams", DEFAULT_DNS_UPSTREAMS)
+            rules = (*dns_rules(record["dns_uid"], upstreams), *rules)
         for priority, *selector in reversed(rules):
             if run("ip", "-4", "rule", "show", "pref", priority).stdout.strip():
                 run("ip", "-4", "rule", "del", "pref", priority, *selector)
@@ -286,15 +332,70 @@ class Health:
         return self.outage
 
 
-def notify_route_change(previous, current, forced):
+class Throughput:
+    def __init__(self, minimum):
+        self.minimum = minimum
+        self.tunnel = None
+        self.proxy = None
+        self.streak = 0
+        self.low = False
+
+    def update(self, tunnel, proxy):
+        self.tunnel, self.proxy = tunnel, proxy
+        direction = 0 if tunnel is None else (-1 if tunnel < self.minimum else 1)
+        if direction * self.streak > 0:
+            self.streak += direction
+        else:
+            self.streak = direction
+        if abs(self.streak) >= 2:
+            self.low = self.streak < 0
+
+    def backup_ready(self):
+        return self.low and self.proxy is not None and self.proxy >= self.minimum
+
+    def next_interval(self, normal_interval):
+        if self.tunnel is not None and self.tunnel < self.minimum:
+            return min(normal_interval, SLOW_SPEED_RECHECK_SEC)
+        return normal_interval
+
+    def status(self):
+        def display(speed):
+            return "нет замера" if speed is None else f"{speed:.2f} Мбит/с"
+        return (f"Скорость со шлюза (порог {self.minimum:g} Мбит/с): "
+                f"AdGuard — {display(self.tunnel)}, Mihomo — {display(self.proxy)}")
+
+
+def sample_throughput(tun, url, minimum, verify_backup):
+    def measure(route):
+        try:
+            result = run("bash", "-c",
+                         'source "$1" && VPNGW_MEASURE_ROUTE="$2" get_vpn_download_speed "$3" "" "$4" 2 4',
+                         "speed-check", str(Path(__file__).with_name("vpn-functions.sh")), route, tun, url,
+                         check=False)
+            speed = float(result.stdout.strip()) if result.returncode == 0 else None
+            return speed if speed is not None and math.isfinite(speed) and speed > 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    tunnel = measure("AdGuard")
+    proxy = measure("Mihomo") if verify_backup or (tunnel is not None and tunnel < minimum) else None
+    return tunnel, proxy
+
+
+def notify_route_change(previous, current, forced, *, speed=False, previous_speed=False, slow=False):
     if forced or previous == current:
         return
     if current == "Mihomo":
-        message = "⚠️ Туннель AdGuard недоступен. Клиенты IPv4 переключены на Mihomo."
+        reason = "Скорость AdGuard ниже порога." if speed else "Туннель AdGuard недоступен."
+        message = f"⚠️ {reason} Клиенты IPv4 переключены на Mihomo."
     elif current == "blocked":
         message = "⚠️ Туннель AdGuard недоступен. Переключиться на резерв Mihomo не удалось."
     elif current == "AdGuard" and previous in {"Mihomo", "blocked"}:
-        message = "✅ Туннель AdGuard восстановлен. Клиенты IPv4 переключены обратно на AdGuard."
+        if previous_speed and slow:
+            message = "⚠️ Резерв Mihomo больше не проходит проверку. Клиенты IPv4 возвращены на AdGuard."
+        else:
+            reason = "Скорость AdGuard восстановилась." if previous_speed else "Туннель AdGuard восстановлен."
+            message = f"✅ {reason} Клиенты IPv4 переключены обратно на AdGuard."
     else:
         return
     sender = Path(__file__).resolve().with_name("vpn-tg-send.sh")
@@ -309,7 +410,15 @@ def record_route(state, now):
         history.write(f"{now} {state}\n")
 
 
-def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False, tunnel_checked_at=None):
+def publish_route_status(state):
+    snapshot = RUNTIME / "status.tmp"
+    snapshot.write_text(f"{state} | {time.strftime('%Y-%m-%d %H:%M:%S %z')}\n")
+    snapshot.chmod(0o644)
+    snapshot.replace(RUNTIME / "status")
+
+
+def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False, tunnel_checked_at=None,
+                   throughput=None, waiting_for=None):
     modes = {"AdGuard": "туннель AdGuard", "AdGuard (checking)": "туннель AdGuard (проверяется)",
              "Mihomo": "прокси Mihomo", "blocked": "заблокирован"}
     tunnel_role = "выбран" if state.startswith("AdGuard") else ("ожидает возврата" if healthy else "ожидает восстановления")
@@ -323,13 +432,19 @@ def publish_checks(state, healthy, proxy_ok, proxy_checked_at, forced=False, tun
     if tunnel_checked_at is None:
         tunnel_checked_at = int(time.time())
     snapshot = RUNTIME / "checks.tmp"
-    snapshot.write_text(
+    text = (
+        f"Режим маршрутизации: {mode}\n"
+        f"Ожидание восстановления сети: {waiting_for}\n"
+        "Проверки AdGuard и Mihomo приостановлены.\n"
+    ) if waiting_for else (
         f"Режим маршрутизации: {mode}\n"
         f"Выбранный маршрут клиентов IPv4: {modes[state]}\n"
         f"HTTPS со шлюза: туннель — {tunnel_role}, {connectivity(healthy)} ({time.strftime('%H:%M:%S %Z', time.localtime(tunnel_checked_at))})\n"
         f"HTTPS со шлюза: прокси — {proxy_role}, {connectivity(proxy_ok)} ({proxy_checked_at})\n"
         + ("Прозрачное проксирование недоступно\n" if state == "blocked" and proxy_ok else "")
+        + (throughput.status() + "\n" if throughput else "")
     )
+    snapshot.write_text(text)
     snapshot.chmod(0o644)
     snapshot.replace(RUNTIME / "checks")
     try:
@@ -354,8 +469,13 @@ def parse_args():
     parser.add_argument("--socket", default="/home/pi/.local/share/mihomo-cli/mihomo.sock")
     parser.add_argument("--transport-port", type=int, default=os.environ.get("FAILOVER_TRANSPORT_PORT", "27015"))
     parser.add_argument("--dns-uid", type=int)
+    parser.add_argument("--dns-upstreams", default=os.environ.get(
+        "FAILOVER_DNS_UPSTREAMS", ",".join(DEFAULT_DNS_UPSTREAMS)))
     parser.add_argument("--fail-after", type=int, default=10)
     parser.add_argument("--recover-after", type=int, default=25)
+    parser.add_argument("--min-speed", type=float, default=os.environ.get("FAILOVER_MIN_MBPS", "5"))
+    parser.add_argument("--speed-interval", type=int, default=os.environ.get("FAILOVER_SPEED_INTERVAL", "60"))
+    parser.add_argument("--speed-url", default=os.environ.get("FAILOVER_SPEED_URL", DEFAULT_SPEED_URL))
     args = parser.parse_args()
     if not all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name) for name in (args.tun, args.lan)):
         parser.error("invalid LAN interface")
@@ -363,10 +483,21 @@ def parse_args():
         args.clients = [ipaddress.IPv4Network(item) for item in args.clients.split(",")]
     except ValueError as exc:
         parser.error(str(exc))
+    try:
+        args.dns_upstreams = tuple(str(ipaddress.IPv4Address(item.strip()))
+                                   for item in args.dns_upstreams.split(","))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len(args.dns_upstreams) > 2 or len(set(args.dns_upstreams)) != len(args.dns_upstreams):
+        parser.error("expected one or two distinct IPv4 DNS upstreams")
     if not 1 <= args.transport_port <= 65535:
         parser.error("invalid transport UDP port")
     if args.fail_after < 1 or args.recover_after < 1:
         parser.error("health intervals must be positive")
+    if not math.isfinite(args.min_speed) or args.min_speed < 0:
+        parser.error("minimum speed must be finite and nonnegative")
+    if args.speed_interval < 10 or not args.speed_url.startswith("https://"):
+        parser.error("speed checks require an HTTPS URL and an interval of at least 10 seconds")
     return args
 
 
@@ -396,7 +527,7 @@ def main():
     if args.apply and dns_uid is None:
         dns_uid = pwd.getpwnam("dnsmasq").pw_uid
     targets = gateway_targets() if args.apply else DEFAULT_TARGETS
-    routing = Routing(args.lan, args.clients, "0x371", dns_uid, args.tun)
+    routing = Routing(args.lan, args.clients, "0x371", dns_uid, args.tun, args.dns_upstreams)
     health = Health(args.fail_after, args.recover_after)
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -407,35 +538,85 @@ def main():
     proxy_checked_at = ""
     state = None
     notification_route = None
+    notification_speed = False
     recorded_route = None
     active = False
     configured = False
+    throughput = Throughput(args.min_speed) if args.apply and args.min_speed else None
+    speed_job = None
+    speed_probe_started = 0.0
+    next_speed_probe = 0.0
+    speed_checked_at = float("-inf")
     try:
         if args.apply:
             if OWNED.exists() or LISTENER_OWNED.exists():
                 cleanup(args.socket)
-            configured = True
-            service_user = run("systemctl", "show", "mihomo-cli.service", "-p", "User",
-                               "--value").stdout.strip() or "root"
-            routing.setup((pwd.getpwnam(service_user).pw_uid, args.transport_port))
-            forced = mode_file.exists()
-            routing.apply(forced, False, forced)
-            scope = RUNTIME / "scope"
-            scope.write_text(json.dumps({"lan": args.lan, "clients": list(map(str, args.clients))}))
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool, ThreadPoolExecutor(max_workers=1) as speed_pool:
             while not stop.is_set():
                 started = time.monotonic()
+                forced = args.apply and mode_file.exists()
+                if args.apply:
+                    waiting_for = None
+                    if not lan_link_ready(args.lan):
+                        waiting_for = args.lan
+                    elif not ensure_wan_route(args.lan):
+                        waiting_for = "маршрут WAN в таблице 100"
+                    if waiting_for:
+                        if state != "waiting-link":
+                            publish_route_status("waiting-link")
+                            logging.info("Waiting for network: %s", waiting_for)
+                        state = "waiting-link"
+                        publish_checks(state, False, False, "", forced, waiting_for=waiting_for)
+                        stop.wait(2)
+                        continue
+                    if state == "waiting-link":
+                        logging.info("Network restored: %s", args.lan)
+                        health = Health(args.fail_after, args.recover_after)
+                        throughput = Throughput(args.min_speed) if args.min_speed else None
+                        if speed_job is not None:
+                            speed_job.cancel()
+                        speed_job = None
+                        next_speed_probe = next_proxy_probe = 0.0
+                        speed_checked_at = float("-inf")
+                        notification_route, notification_speed = None, False
+                        active = proxy_ok = False
+                        proxy_checked_at = ""
+                    if not configured:
+                        configured = True
+                        service_user = run("systemctl", "show", "mihomo-cli.service", "-p", "User",
+                                           "--value").stdout.strip() or "root"
+                        routing.setup((pwd.getpwnam(service_user).pw_uid, args.transport_port))
+                        routing.apply(forced, False, forced)
+                        scope = RUNTIME / "scope"
+                        scope.write_text(json.dumps({"lan": args.lan, "clients": list(map(str, args.clients))}))
                 healthy = probe(pool, targets, "--proxy", "", "--interface", f"if!{args.tun}")
+                if args.apply and not lan_link_ready(args.lan):
+                    continue
                 tunnel_checked_at = int(time.time())
                 outage = health.update(healthy, time.monotonic(), started)
                 forced = args.apply and mode_file.exists()
+                if throughput:
+                    if speed_job is not None and speed_job.done():
+                        throughput.update(*speed_job.result())
+                        speed_checked_at = started
+                        next_speed_probe = speed_probe_started + throughput.next_interval(args.speed_interval)
+                        logging.info("%s", throughput.status())
+                        speed_job = None
+                    if speed_job is None and healthy and not forced and started >= next_speed_probe:
+                        speed_probe_started = started
+                        speed_job = speed_pool.submit(sample_throughput, args.tun, args.speed_url,
+                                                      throughput.minimum, throughput.low)
+                speed_backup = bool(healthy and throughput and throughput.backup_ready()
+                                    and started - speed_checked_at <= 2 * args.speed_interval)
                 if (forced or outage) and args.apply:
                     routing.apply(True, active, forced)
-                if forced or outage or (args.apply and started >= next_proxy_probe):
+                if forced or outage or speed_backup or (args.apply and started >= next_proxy_probe):
                     proxy_ok = probe(pool, targets, "--proxy", "socks5://127.0.0.1:7897")
                     proxy_checked_at = time.strftime("%H:%M:%S %Z")
                     next_proxy_probe = time.monotonic() + 60
-                if forced or outage:
+                if args.apply and not lan_link_ready(args.lan):
+                    continue
+                if forced or outage or speed_backup:
                     ready = proxy_ok
                     try:
                         if ready and args.apply:
@@ -444,20 +625,17 @@ def main():
                         logging.warning("Mihomo unavailable: %s", exc)
                         ready = False
                     auto_backup = health.select_backup(healthy, ready)
-                    active = ready if forced else auto_backup
+                    active = ready if forced else auto_backup or (speed_backup and ready)
                     outage = health.outage
                     new_state = "Mihomo" if active else ("blocked" if forced or outage else "AdGuard")
                 else:
                     active = False
                     new_state = "AdGuard" if healthy else "AdGuard (checking)"
                 if args.apply:
-                    routing.apply(forced or outage, active, forced)
+                    routing.apply(forced or outage or active, active, forced)
                 if new_state != state:
                     if args.apply:
-                        snapshot = RUNTIME / "status.tmp"
-                        snapshot.write_text(f"{new_state} | {time.strftime('%Y-%m-%d %H:%M:%S %z')}\n")
-                        snapshot.chmod(0o644)
-                        snapshot.replace(RUNTIME / "status")
+                        publish_route_status(new_state)
                     logging.info("%s (%s)", new_state, "apply" if args.apply else "observe")
                     state = new_state
                 if args.apply:
@@ -470,10 +648,14 @@ def main():
                         except OSError as exc:
                             logging.warning("Could not save report route history: %s", exc)
                     publish_checks(new_state, healthy, proxy_ok, proxy_checked_at,
-                                   forced, tunnel_checked_at)
+                                   forced, tunnel_checked_at, throughput)
                     if new_state != "AdGuard (checking)":
-                        notify_route_change(notification_route, new_state, forced)
+                        using_speed = active and speed_backup and not outage and not forced
+                        notify_route_change(notification_route, new_state, forced, speed=using_speed,
+                                            previous_speed=notification_speed,
+                                            slow=bool(throughput and throughput.low))
                         notification_route = new_state if not forced else None
+                        notification_speed = using_speed
                 stop.wait(max(0, 2 - (time.monotonic() - started)))
     finally:
         if configured:
